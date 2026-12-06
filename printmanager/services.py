@@ -1,5 +1,8 @@
+import gzip
+import mmap
 import os
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -18,6 +21,7 @@ class CupsError(RuntimeError):
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 SAFE_OPTION = re.compile(r"^[A-Za-z0-9_.-]+$")
 SAFE_PAGE_RANGES = re.compile(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$")
+PWG_GZIP_MIN_BYTES = 64 * 1024 * 1024
 MEDIA_POINTS = {
     "a3": (841.89, 1190.55),
     "iso_a3_297x420mm": (841.89, 1190.55),
@@ -122,6 +126,7 @@ IPP_ATTRIBUTES = (
     "copies-supported", "output-bin-default", "output-bin-supported",
     "finishings-default", "finishings-supported", "media-col-default",
     "document-format-default", "document-format-preferred", "document-format-supported",
+    "printer-device-id",
     "printer-state-reasons", "printer-state-message", "printer-alert", "printer-alert-description",
     "marker-names", "marker-colors", "marker-types",
     "marker-levels", "marker-low-levels", "marker-high-levels",
@@ -177,6 +182,12 @@ def parse_ipp_attributes(output, uri=""):
         "defaults": {name: spec["selected"] for name, spec in options.items() if spec.get("selected")},
         "document_formats": values("document-format-supported"),
         "preferred_document_format": raw.get("document-format-preferred", ""),
+        "postscript_supported": "POSTSCRIPT" in re.split(
+            r"[,\s]+", (re.search(r"(?:^|;)CMD:([^;]*)", raw.get("printer-device-id", "")) or ["", ""])[1].upper()
+        ),
+        "pwg_sheet_back": raw.get("pwg-raster-document-sheet-back", ""),
+        "pwg_resolutions": values("pwg-raster-document-resolution-supported"),
+        "compressions": values("compression-supported"),
         "supplies": _parse_supplies(raw),
         "state_reasons": values("printer-state-reasons"),
         "alerts": _printer_alerts(values("printer-state-reasons"), raw),
@@ -296,18 +307,21 @@ def _resolution_dpi(options):
     return min(max(int(match.group(1)) if match else 600, 72), 1200)
 
 
-def _convert_pdf(path, document_format, options, page_ranges=""):
+def _convert_pdf(path, document_format, options, page_ranges="", pwg_sheet_back=""):
     """Render a PDF to a format accepted natively by a driverless printer."""
     if page_ranges and not SAFE_PAGE_RANGES.fullmatch(page_ranges):
         raise CupsError("Invalid page range.")
     if document_format == "application/pdf":
         is_mono = options.get("print-color-mode") == "monochrome"
         device, suffix = ("pdfimage8" if is_mono else "pdfimage24"), ".pdf"
+    elif document_format == "application/octet-stream":
+        # IPP auto-sensing: the printer identifies the PostScript payload.
+        device, suffix = "ps2write", ".ps"
     elif document_format == "image/pwg-raster":
         device, suffix = "pwgraster", ".pwg"
     elif document_format == "image/urf":
         is_mono = options.get("print-color-mode") == "monochrome"
-        device, suffix = ("urfgray" if is_mono else "urf"), ".urf"
+        device, suffix = ("urfgray" if is_mono else "urfrgb"), ".urf"
     else:
         raise CupsError(f"No PDF conversion is available for {document_format}.")
 
@@ -325,7 +339,7 @@ def _convert_pdf(path, document_format, options, page_ranges=""):
         "gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", f"-sDEVICE={device}",
         f"-r{resolution}", f"-sOutputFile={output_path}",
     ]
-    page_size = MEDIA_POINTS.get(str(options.get("media", "")).lower())
+    page_size = MEDIA_POINTS.get(str(options.get("media", "")).lower()) if device != "ps2write" else None
     if page_size:
         width, height = page_size
         # Raster dimensions describe the physical sheet as it moves through the
@@ -341,15 +355,26 @@ def _convert_pdf(path, document_format, options, page_ranges=""):
             f"-dDEVICEWIDTHPOINTS={width}", f"-dDEVICEHEIGHTPOINTS={height}",
         ]
     if device == "pwgraster":
+        # Ghostscript must render the back pages in the printer's native
+        # coordinate system, not just mark Duplex/Tumble in the page header.
+        sheet_back = {"normal": "Normal", "rotated": "Rotated",
+                      "flipped": "Flipped", "manual-tumble": "ManualTumble"}.get(pwg_sheet_back.lower())
+        if sheet_back:
+            args.append(f"-scupsBackSideOrientation={sheet_back}")
         if options.get("print-color-mode") == "monochrome":
             # Driverless monochrome printers commonly advertise only sGray_8.
             # Ghostscript otherwise emits Black_1, which some firmware accepts
             # as a job but renders as blank pages.
-            raster_setup = "<</cupsColorSpace 18 /cupsBitsPerColor 8 /cupsBitsPerPixel 8 /cupsColorOrder 0>>setpagedevice"
-            args += ["-sColorConversionStrategy=Gray", "-dProcessColorModel=/DeviceGray"]
+            args += ["-dcupsColorSpace=18", "-dcupsBitsPerColor=8", "-dcupsColorOrder=0",
+                     "-sColorConversionStrategy=Gray", "-dProcessColorModel=/DeviceGray"]
         else:
-            raster_setup = "<</cupsColorSpace 19 /cupsBitsPerColor 8 /cupsBitsPerPixel 24 /cupsColorOrder 0>>setpagedevice"
-        args += ["-c", raster_setup, "-f"]
+            args += ["-dcupsColorSpace=19", "-dcupsBitsPerColor=8", "-dcupsColorOrder=0"]
+        sides = options.get("sides")
+        if sides in {"one-sided", "two-sided-long-edge", "two-sided-short-edge"}:
+            args += [
+                f"-dDuplex={'false' if sides == 'one-sided' else 'true'}",
+                f"-dTumble={'true' if sides == 'two-sided-short-edge' else 'false'}",
+            ]
     if page_ranges:
         args.append(f"-sPageList={page_ranges}")
     args.append(str(path))
@@ -357,14 +382,44 @@ def _convert_pdf(path, document_format, options, page_ranges=""):
         _run(args, timeout=settings.CUPS_CONVERSION_TIMEOUT)
         if not output_path.is_file() or output_path.stat().st_size == 0:
             raise CupsError("PDF conversion produced an empty print document.")
+        if device == "ps2write":
+            _set_postscript_duplex(output_path, options.get("sides"))
         if document_format == "image/urf" and options.get("print-color-mode") == "monochrome":
             _normalize_urf_luminance(output_path)
+        if document_format == "image/urf":
+            _validate_urf_header(output_path, options)
         if document_format == "image/pwg-raster":
+            _set_pwg_backside_transforms(output_path, options.get("sides"), pwg_sheet_back)
             _validate_pwg_header(output_path, options)
         return output_path
     except Exception:
         output_path.unlink(missing_ok=True)
         raise
+
+
+def _set_postscript_duplex(path, sides):
+    """Set hardware duplex in the PDL as well as the IPP job ticket."""
+    if sides not in {"one-sided", "two-sided-long-edge", "two-sided-short-edge"}:
+        return
+    duplex = "false" if sides == "one-sided" else "true"
+    tumble = "true" if sides == "two-sided-short-edge" else "false"
+    setup = (f"%%BeginSetup\n<< /Duplex {duplex} /Tumble {tumble} >> setpagedevice\n"
+             "%%EndSetup\n").encode("ascii")
+    temporary = tempfile.NamedTemporaryFile(prefix="print-", suffix=".ps", delete=False)
+    temporary_path = Path(temporary.name)
+    try:
+        with temporary, path.open("rb") as original:
+            found = False
+            for line in original:
+                temporary.write(line)
+                if not found and line.strip() == b"%%EndProlog":
+                    temporary.write(setup)
+                    found = True
+            if not found:
+                raise CupsError("PostScript conversion produced no prolog boundary.")
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def _encode_urf_row(row):
@@ -453,6 +508,24 @@ def _normalize_urf_luminance(path):
     Path(path).write_bytes(output)
 
 
+def _validate_urf_header(path, options):
+    """Check that Ghostscript produced an AirPrint color model and sheet size."""
+    with Path(path).open("rb") as document:
+        header = document.read(44)
+    if len(header) < 44 or header[:8] != b"UNIRAST\0":
+        raise CupsError("PDF conversion produced an invalid URF document.")
+    depth, color_space = header[12:14]
+    expected = (8, 0) if options.get("print-color-mode") == "monochrome" else (24, 5)
+    if (depth, color_space) != expected:
+        raise CupsError("PDF conversion produced an unsupported URF color format.")
+    page_size = MEDIA_POINTS.get(str(options.get("media", "")).lower())
+    if page_size:
+        width, height, dpi = struct.unpack_from(">III", header, 24)
+        expected_pixels = tuple(round(points * min(_resolution_dpi(options), 600) / 72) for points in page_size)
+        if (width, height) != expected_pixels or dpi != min(_resolution_dpi(options), 600):
+            raise CupsError("PDF conversion produced URF dimensions that do not match the physical paper.")
+
+
 def _validate_pwg_header(path, options):
     """Reject PWG output that does not match the standard 8-bit color model."""
     header = Path(path).read_bytes()[:408]
@@ -464,6 +537,14 @@ def _validate_pwg_header(path, options):
     expected = (8, 8, 18) if options.get("print-color-mode") == "monochrome" else (8, 24, 19)
     if (bits_per_color, bits_per_pixel, color_space) != expected:
         raise CupsError("PDF conversion produced an unsupported PWG Raster color format.")
+    sides = options.get("sides")
+    if sides in {"one-sided", "two-sided-long-edge", "two-sided-short-edge"}:
+        duplex = struct.unpack_from(">I", header, 276)[0]
+        tumble = struct.unpack_from(">I", header, 372)[0]
+        expected_duplex = int(sides != "one-sided")
+        expected_tumble = int(sides == "two-sided-short-edge")
+        if (duplex, tumble) != (expected_duplex, expected_tumble):
+            raise CupsError("PDF conversion produced PWG Raster duplex settings that do not match the print job.")
     page_size = MEDIA_POINTS.get(str(options.get("media", "")).lower())
     if page_size:
         width, height = struct.unpack_from(">II", header, 376)
@@ -471,6 +552,28 @@ def _validate_pwg_header(path, options):
         expected_pixels = tuple(round(points * dpi / 72) for points in page_size)
         if (width, height) != expected_pixels:
             raise CupsError("PDF conversion produced PWG Raster dimensions that do not match the physical paper.")
+
+
+def _set_pwg_backside_transforms(path, sides, sheet_back):
+    """Fill the PWG coordinate fields that Ghostscript leaves unset."""
+    backside = {
+        ("two-sided-long-edge", "rotated"): (-1, -1),
+        ("two-sided-short-edge", "manual-tumble"): (-1, -1),
+        ("two-sided-long-edge", "flipped"): (1, -1),
+        ("two-sided-short-edge", "flipped"): (-1, 1),
+    }.get((sides, sheet_back.lower()), (1, 1))
+    with Path(path).open("r+b") as document, mmap.mmap(document.fileno(), 0) as raster:
+        position = 0
+        page = 0
+        while (position := raster.find(b"PwgRaster\0", position)) != -1:
+            if position + 1796 > len(raster):
+                raise CupsError("PDF conversion produced a truncated PWG Raster page header.")
+            transform = (1, 1) if page % 2 == 0 or sides == "one-sided" else backside
+            struct.pack_into(">ii", raster, position + 456, *transform)
+            page += 1
+            position += 1796
+        if not page:
+            raise CupsError("PDF conversion produced no PWG Raster pages.")
 
 
 def _pdf_contains_images(path) -> bool:
@@ -484,15 +587,25 @@ def _pdf_contains_images(path) -> bool:
 def _select_document_format(printer, path=None):
     formats = list(printer.document_formats or [])
     preferred = printer.preferred_document_format
+    override = getattr(printer, "document_format_override", "")
+    identity = None
     if not formats:
         identity = inspect_ipp_printer(printer.device_uri)
         formats = identity.get("document_formats", [])
         preferred = identity.get("preferred_document_format", "")
+    if override:
+        if override not in formats:
+            raise CupsError(f"The selected document format {override} is not advertised by the printer.")
+        return override
+    if "application/pdf" not in formats and "application/octet-stream" in formats:
+        identity = identity or inspect_ipp_printer(printer.device_uri)
+        if identity.get("postscript_supported"):
+            return "application/octet-stream"
     # Preserve the original PDF whenever the printer accepts it.  This keeps
     # text and vector graphics intact and also avoids printers which advertise
     # URF/PWG support but abort those jobs later with document-format-error.
     # Raster conversion remains available only for printers without PDF input.
-    candidates = ("application/pdf", preferred, "image/urf", "image/pwg-raster")
+    candidates = ("application/pdf", preferred if preferred != "application/octet-stream" else "", "image/urf", "image/pwg-raster")
     for candidate in candidates:
         if candidate in formats:
             return candidate
@@ -558,16 +671,17 @@ def _direct_ipp_request(*, printer, source_path, title, copies, document_format,
 
 
 def _ipp_job_operation(*, printer, job_uri, operation, source_path=None, document_format=None,
-                       timeout=None):
+                       compression=None, timeout=None):
     body = [
         "{", f'NAME "{operation}"', f"OPERATION {operation}",
         "GROUP operation-attributes-tag", "ATTR charset attributes-charset utf-8",
-        "ATTR language attributes-natural-language en", f"ATTR uri printer-uri {printer.device_uri}",
-        f"ATTR uri job-uri {job_uri}", "ATTR name requesting-user-name pdf-manager",
+        "ATTR language attributes-natural-language en", f"ATTR uri job-uri {job_uri}",
+        "ATTR name requesting-user-name pdf-manager",
     ]
     if operation == "Send-Document":
         body += [
             f"ATTR mimeMediaType document-format {_ipp_value(document_format, 'document format')}",
+            *([f"ATTR keyword compression {_ipp_value(compression, 'compression')}"] if compression else []),
             "ATTR boolean last-document true",
         ]
         escaped_path = str(source_path).replace("\\", "\\\\").replace('"', '\\"')
@@ -660,11 +774,14 @@ def certify_printer(printer):
     report = {"transport": "ipp-create-send", "document_format": document_format, "sides": {}}
     for mode in modes:
         options = {**printer.default_options, "sides": mode}
+        if document_format in {"image/pwg-raster", "image/urf"} and _resolution_dpi(options) > 600:
+            options["printer-resolution"] = "600dpi"
+        options = _transport_options(options, document_format)
         job_uri = ""
         try:
-            _direct_ipp_request(
+            options = _validate_transport_options(
                 printer=printer, source_path="", title=f"Certification {mode}", copies=1,
-                document_format=document_format, options=options, operation="Validate-Job",
+                document_format=document_format, options=options,
             )
             created = _direct_ipp_request(
                 printer=printer, source_path="", title=f"Certification {mode}", copies=1,
@@ -718,7 +835,6 @@ def _raster_copy_source(path, copies, page_ranges, collate, duplex):
                 for copy in range(copies):
                     for page in pages:
                         output.insert_pdf(source, from_page=page, to_page=page)
-                    # A duplex copy must not share its last sheet with the next copy.
                     if duplex and len(pages) % 2 and copy < copies - 1:
                         rect = source[pages[-1]].rect
                         output.new_page(width=rect.width, height=rect.height)
@@ -733,6 +849,43 @@ def _raster_copy_source(path, copies, page_ranges, collate, duplex):
         raise
 
 
+def _validate_transport_options(*, printer, source_path, title, copies, document_format, options):
+    """Retry only the IPP options the device explicitly rejects."""
+    prepared = dict(options)
+    for _ in range(3):
+        try:
+            _direct_ipp_request(
+                printer=printer, source_path=source_path, title=title, copies=copies,
+                document_format=document_format, options=prepared, operation="Validate-Job",
+            )
+            return prepared
+        except CupsError as exc:
+            error = str(exc)
+            if (
+                "client-error-attributes-or-values-not-supported" in error
+                and "media-source (unsupported)" in error
+                and "media-source" in prepared
+            ):
+                source = prepared["media-source"]
+                default_source = printer.supported_options.get("media-source", {}).get("selected")
+                if source not in {"auto", default_source}:
+                    raise CupsError(
+                        f"The printer cannot select the {source} tray with a direct IPP "
+                        "media-source option. Choose the printer's default tray."
+                    ) from exc
+                prepared.pop("media-source")
+            elif (
+                "client-error-conflicting-attributes" in error
+                and "printer-resolution (resolution)" in error
+                and prepared.get("print-quality") == "high"
+                and "printer-resolution" in prepared
+            ):
+                prepared.pop("printer-resolution")
+            else:
+                raise
+    raise CupsError("The printer rejected the print options after validation retries.")
+
+
 def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None):
     _validate_name(printer.name, "printer name")
     if not Path(path).is_file():
@@ -741,31 +894,48 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None):
     document_format = _select_document_format(printer, Path(path))
     if document_format in {"image/pwg-raster", "image/urf"} and _resolution_dpi(merged) > 600:
         merged["printer-resolution"] = "600dpi"
+    pwg_sheet_back = ""
+    use_gzip = False
+    if document_format == "image/pwg-raster":
+        identity = inspect_ipp_printer(printer.device_uri)
+        pwg_sheet_back = identity["pwg_sheet_back"]
+        use_gzip = "gzip" in identity["compressions"]
+    if document_format == "image/pwg-raster" and merged.get("sides", "").startswith("two-sided-"):
+        if pwg_sheet_back.lower() not in {"normal", "rotated", "flipped", "manual-tumble"}:
+            raise CupsError("The printer did not report a supported PWG Raster back-side orientation.")
     converted_path = None
+    compressed_path = None
     copied_path = None
     try:
         source_path = Path(path)
         transport_options = _transport_options(merged, document_format)
+        if document_format in {"image/urf", "image/pwg-raster"} and int(copies) > 1:
+            copied_path = _raster_copy_source(
+                source_path, int(copies), page_ranges,
+                str(merged.get("Collate", "True")).lower() != "false",
+                merged.get("sides") in {"two-sided-long-edge", "two-sided-short-edge"},
+            )
+            source_path = copied_path
+            page_ranges = ""
+            copies = 1
         if document_format != "application/pdf":
-            if int(copies) > 1:
-                copied_path = _raster_copy_source(
-                    source_path, int(copies), page_ranges,
-                    str(merged.get("Collate", "True")).lower() != "false",
-                    merged.get("sides") in {"two-sided-long-edge", "two-sided-short-edge"},
-                )
-                source_path = copied_path
-                page_ranges = ""
-                copies = 1
-            converted_path = _convert_pdf(source_path, document_format, merged, page_ranges)
+            converted_path = _convert_pdf(source_path, document_format, merged, page_ranges, pwg_sheet_back)
             source_path = converted_path
+            if use_gzip and converted_path.stat().st_size > PWG_GZIP_MIN_BYTES:
+                compressed = tempfile.NamedTemporaryFile(prefix="print-", suffix=".pwg.gz", delete=False)
+                compressed_path = Path(compressed.name)
+                compressed.close()
+                with converted_path.open("rb") as original, gzip.open(compressed_path, "wb", compresslevel=1) as packed:
+                    shutil.copyfileobj(original, packed, length=1024 * 1024)
+                source_path = compressed_path
         # Orientation and scaling have already been baked into raster formats.
         # Reapplying them in IPP can rotate the bitmap outside the physical
         # imageable area on otherwise successful driverless jobs.
         # Validate directly against the printer. The classic CUPS IPP backend
         # silently replaced duplex with one-sided for pass-through URF jobs.
-        _direct_ipp_request(
+        transport_options = _validate_transport_options(
             printer=printer, source_path=source_path, title=title, copies=copies,
-            document_format=document_format, options=transport_options, operation="Validate-Job",
+            document_format=document_format, options=transport_options,
         )
         created = _direct_ipp_request(
             printer=printer, source_path=source_path, title=title, copies=copies,
@@ -782,6 +952,7 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None):
             _ipp_job_operation(
                 printer=printer, job_uri=job_uri.group(1), operation="Send-Document",
                 source_path=source_path, document_format=document_format,
+                compression="gzip" if compressed_path else None,
             )
         except Exception:
             try:
@@ -792,6 +963,8 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None):
         accepted = f"IPP job {job_id.group(1)} accepted by {printer.name}"
         return accepted, merged, effective, job_uri.group(1)
     finally:
+        if compressed_path:
+            compressed_path.unlink(missing_ok=True)
         if converted_path:
             converted_path.unlink(missing_ok=True)
         if copied_path:

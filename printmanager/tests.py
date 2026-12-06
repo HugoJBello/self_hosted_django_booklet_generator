@@ -1,3 +1,4 @@
+import gzip
 import io
 import os
 import json
@@ -17,9 +18,10 @@ from activity.models import Activity, Artifact
 from .models import Printer, PrintJob
 from .image_documents import PAPER_SIZES, image_layout
 from .services import (
-    CupsError, _convert_pdf, _normalize_urf_luminance, _raster_copy_source, _select_document_format,
-    _transport_options, parse_devices,
-    parse_ipp_attributes, parse_option_lines, probe_printer, read_job_status,
+    CupsError, _convert_pdf, _normalize_urf_luminance, _raster_copy_source,
+    _select_document_format,
+    _ipp_job_operation, _transport_options, _validate_transport_options, parse_devices,
+    certify_printer, parse_ipp_attributes, parse_option_lines, probe_printer, read_job_status,
     submit_pdf,
 )
 from .tasks import refresh_print_job, submit_print_job
@@ -68,6 +70,100 @@ class CupsParsingTests(TestCase):
             self.assertNotEqual(converted_source, path)
             self.assertFalse(converted_source.exists())
 
+    @patch("printmanager.services._run")
+    def test_ipp_send_document_declares_lossless_compression(self, run):
+        templates = []
+        run.side_effect = lambda args, **kwargs: templates.append(Path(args[-1]).read_text()) or ""
+        printer = type("Printer", (), {"device_uri": "ipp://printer/ipp/print"})()
+        _ipp_job_operation(
+            printer=printer, job_uri="ipp://printer/jobs/1", operation="Send-Document",
+            source_path="/tmp/document.pwg.gz", document_format="image/pwg-raster",
+            compression="gzip",
+        )
+        self.assertIn("ATTR keyword compression gzip", templates[0])
+        self.assertIn("ATTR mimeMediaType document-format image/pwg-raster", templates[0])
+
+    @patch("printmanager.services._run")
+    def test_job_operations_use_job_uri_without_printer_uri(self, run):
+        printer = type("Printer", (), {"device_uri": "ipp://printer/ipp/print"})()
+        job_uri = "ipp://printer/jobs/8"
+        requests = []
+        run.side_effect = lambda args, **kwargs: requests.append(Path(args[-1]).read_text()) or ""
+        for operation in ("Get-Job-Attributes", "Send-Document", "Cancel-Job"):
+            with self.subTest(operation=operation):
+                _ipp_job_operation(
+                    printer=printer, job_uri=job_uri, operation=operation,
+                    source_path="/tmp/document.urf", document_format="image/urf",
+                )
+                request = requests[-1]
+                self.assertIn(f"ATTR uri job-uri {job_uri}", request)
+                self.assertNotIn("ATTR uri printer-uri", request)
+
+    @patch("printmanager.services._ipp_job_operation")
+    @patch("printmanager.services._direct_ipp_request")
+    @patch("printmanager.services._validate_transport_options")
+    def test_certification_uses_validated_transport_options(self, validate, request, operation):
+        printer = type("Printer", (), {
+            "name": "office", "device_uri": "ipp://printer/ipp/print",
+            "default_options": {"media-source": "auto", "printer-resolution": "4800x1200dpi",
+                                "print-quality": "high", "orientation-requested": "3"},
+            "supported_options": {"sides": {"choices": ["two-sided-long-edge"]}},
+            "document_formats": ["image/urf"], "preferred_document_format": "image/urf",
+        })()
+        validate.return_value = {"sides": "two-sided-long-edge", "print-quality": "high"}
+        request.return_value = "job-uri (uri) = ipp://printer/jobs/42"
+        operation.side_effect = ["sides (keyword) = two-sided-long-edge", ""]
+        report = certify_printer(printer)
+        self.assertTrue(report["sides"]["two-sided-long-edge"]["verified"])
+        self.assertEqual(validate.call_args.kwargs["options"]["printer-resolution"], "600dpi")
+        self.assertNotIn("orientation-requested", validate.call_args.kwargs["options"])
+        self.assertEqual(request.call_args.kwargs["options"], validate.return_value)
+
+    @patch("printmanager.services._direct_ipp_request")
+    def test_ipp_validation_retries_only_rejected_epson_options(self, request):
+        printer = type("Printer", (), {
+            "supported_options": {"media-source": {"selected": "main"}},
+        })()
+        request.side_effect = [
+            CupsError("client-error-attributes-or-values-not-supported\nmedia-source (unsupported)"),
+            CupsError("client-error-conflicting-attributes\nprinter-resolution (resolution) = 600dpi"),
+            "successful-ok",
+        ]
+        options = {"media-source": "auto", "printer-resolution": "600dpi",
+                   "print-quality": "high", "sides": "two-sided-long-edge"}
+        prepared = _validate_transport_options(
+            printer=printer, source_path="", title="test", copies=1,
+            document_format="image/urf", options=options,
+        )
+        self.assertEqual(prepared, {"print-quality": "high", "sides": "two-sided-long-edge"})
+        self.assertEqual(options["media-source"], "auto")
+        self.assertEqual(request.call_count, 3)
+
+    @patch("printmanager.services._direct_ipp_request")
+    def test_ipp_validation_keeps_options_other_printers_accept(self, request):
+        printer = object()
+        options = {"media-source": "tray-2", "printer-resolution": "600dpi"}
+        self.assertEqual(_validate_transport_options(
+            printer=printer, source_path="", title="test", copies=1,
+            document_format="image/urf", options=options,
+        ), options)
+        request.assert_called_once()
+
+    @patch("printmanager.services._direct_ipp_request")
+    def test_ipp_validation_does_not_discard_explicit_tray(self, request):
+        printer = type("Printer", (), {
+            "supported_options": {"media-source": {"selected": "main"}},
+        })()
+        request.side_effect = CupsError(
+            "client-error-attributes-or-values-not-supported\nmedia-source (unsupported)"
+        )
+        with self.assertRaisesRegex(CupsError, "cannot select the alternate tray"):
+            _validate_transport_options(
+                printer=printer, source_path="", title="test", copies=1,
+                document_format="image/urf", options={"media-source": "alternate"},
+            )
+        request.assert_called_once()
+
     def test_raster_transport_does_not_reapply_layout(self):
         requested = {
             "media": "iso_a4_210x297mm", "orientation-requested": "4",
@@ -100,6 +196,28 @@ class CupsParsingTests(TestCase):
         finally:
             os.unlink(handle.name)
 
+    def test_color_urf_conversion_uses_printer_supported_rgb24(self):
+        source = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        source.close()
+        document = fitz.open()
+        page = document.new_page(width=595.28, height=841.89)
+        page.draw_rect(fitz.Rect(50, 50, 150, 150), color=(1, 0, 0), fill=(1, 0, 0))
+        document.save(source.name)
+        document.close()
+        output = None
+        try:
+            output = _convert_pdf(Path(source.name), "image/urf", {
+                "media": "iso_a4_210x297mm", "printer-resolution": "300dpi",
+                "print-color-mode": "color",
+            })
+            header = output.read_bytes()[:44]
+            self.assertEqual(header[:8], b"UNIRAST\0")
+            self.assertEqual(header[12:14], bytes((24, 5)))
+        finally:
+            if output:
+                output.unlink(missing_ok=True)
+            os.unlink(source.name)
+
     def test_image_pdf_uses_printer_preferred_raster_format(self):
         handle = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
         handle.close()
@@ -118,6 +236,59 @@ class CupsParsingTests(TestCase):
             self.assertEqual(_select_document_format(printer, Path(handle.name)), "image/urf")
         finally:
             os.unlink(handle.name)
+
+    def test_document_format_override_takes_priority_and_must_be_supported(self):
+        printer = type("Printer", (), {
+            "document_formats": ["image/urf", "image/pwg-raster"],
+            "preferred_document_format": "image/urf",
+            "document_format_override": "image/pwg-raster",
+        })()
+        self.assertEqual(_select_document_format(printer), "image/pwg-raster")
+        printer.document_format_override = "application/pdf"
+        with self.assertRaisesRegex(CupsError, "not advertised"):
+            _select_document_format(printer)
+
+    @patch("printmanager.services.inspect_ipp_printer")
+    def test_postscript_auto_sensing_requires_device_language(self, inspect):
+        printer = type("Printer", (), {
+            "device_uri": "ipp://printer/ipp/print",
+            "document_formats": ["application/octet-stream", "image/urf"],
+            "preferred_document_format": "image/urf",
+            "document_format_override": "",
+        })()
+        inspect.return_value = {"postscript_supported": True}
+        self.assertEqual(_select_document_format(printer), "application/octet-stream")
+        inspect.return_value = {"postscript_supported": False}
+        self.assertEqual(_select_document_format(printer), "image/urf")
+        printer.document_formats.append("application/pdf")
+        self.assertEqual(_select_document_format(printer), "application/pdf")
+
+    def test_ipp_device_id_identifies_postscript_only_in_cmd(self):
+        prefix = "document-format-supported (1setOf mimeMediaType) = application/octet-stream,image/urf\n"
+        self.assertTrue(parse_ipp_attributes(prefix + "printer-device-id (textWithoutLanguage) = MFG:EPSON;CMD:PCL,POSTSCRIPT,URF;MDL:Test;")["postscript_supported"])
+        self.assertFalse(parse_ipp_attributes(prefix + "printer-device-id (textWithoutLanguage) = MFG:EPSON;CMD:PCL,URF;MDL:POSTSCRIPT;")["postscript_supported"])
+
+    def test_postscript_conversion_preserves_vectors_and_sets_long_edge_duplex(self):
+        source = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        source.close()
+        document = fitz.open()
+        document.new_page().insert_text((72, 72), "Vector text")
+        document.save(source.name)
+        document.close()
+        output = None
+        try:
+            output = _convert_pdf(Path(source.name), "application/octet-stream", {
+                "sides": "two-sided-long-edge", "printer-resolution": "600dpi",
+            })
+            content = output.read_bytes()
+            self.assertTrue(content.startswith(b"%!PS-Adobe"))
+            self.assertIn(b"<< /Duplex true /Tumble false >> setpagedevice", content)
+            self.assertIn(b"%%Page:", content)
+            self.assertNotIn(b"image/pwg-raster", content)
+        finally:
+            if output:
+                output.unlink(missing_ok=True)
+            os.unlink(source.name)
 
     def test_image_pdf_prefers_original_pdf_when_supported(self):
         handle = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
@@ -171,6 +342,55 @@ class CupsParsingTests(TestCase):
         finally:
             os.unlink(handle.name)
 
+    @patch("printmanager.services.PWG_GZIP_MIN_BYTES", 10)
+    @patch("printmanager.services.inspect_ipp_printer")
+    @patch("printmanager.services._convert_pdf")
+    @patch("printmanager.services._validate_transport_options")
+    @patch("printmanager.services._direct_ipp_request")
+    @patch("printmanager.services._ipp_job_operation")
+    def test_large_pwg_uses_gzip_only_when_supported(self, operation, direct, validate,
+                                                      convert, inspect):
+        printer = type("Printer", (), {
+            "name": "office", "device_uri": "ipp://printer/ipp/print",
+            "default_options": {"sides": "two-sided-long-edge", "printer-resolution": "600dpi"},
+            "document_formats": ["image/pwg-raster"],
+            "preferred_document_format": "image/pwg-raster",
+            "document_format_override": "",
+        })()
+        source = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        source.close()
+        Path(source.name).write_bytes(b"source")
+        validate.side_effect = lambda **kwargs: kwargs["options"]
+        direct.return_value = "job-id (integer) = 42\njob-uri (uri) = ipp://printer/jobs/42"
+        sent = []
+
+        def record_operation(**kwargs):
+            if kwargs["operation"] == "Send-Document":
+                sent.append((kwargs["compression"], Path(kwargs["source_path"]).read_bytes()))
+            return "sides (keyword) = two-sided-long-edge"
+
+        operation.side_effect = record_operation
+        try:
+            for compressions, payload, expected_gzip in (
+                (["none", "gzip"], b"PwgRaster" * 4, True),
+                (["none", "gzip"], b"small", False),
+                (["none"], b"PwgRaster" * 4, False),
+            ):
+                with self.subTest(compressions=compressions, payload=payload):
+                    converted = tempfile.NamedTemporaryFile(suffix=".pwg", delete=False)
+                    converted.write(payload)
+                    converted.close()
+                    convert.return_value = Path(converted.name)
+                    inspect.return_value = {"pwg_sheet_back": "rotated", "compressions": compressions}
+                    _, merged, _, _ = submit_pdf(printer=printer, path=source.name, title="booklet.pdf")
+                    compression, transmitted = sent[-1]
+                    self.assertEqual(compression, "gzip" if expected_gzip else None)
+                    self.assertEqual(gzip.decompress(transmitted) if expected_gzip else transmitted, payload)
+                    self.assertEqual(merged["printer-resolution"], "600dpi")
+                    self.assertEqual(convert.call_args.args[2]["printer-resolution"], "600dpi")
+        finally:
+            os.unlink(source.name)
+
     @patch("printmanager.services._run")
     def test_pdf_only_printer_gets_raster_backed_normalized_pdf(self, run):
         source = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
@@ -212,12 +432,14 @@ class CupsParsingTests(TestCase):
 
         def create_output(args, **_kwargs):
             output = next(item.split("=", 1)[1] for item in args if item.startswith("-sOutputFile="))
-            header = bytearray(408)
+            mono = "-dcupsColorSpace=18" in args
+            header = bytearray(1800)
             header[:4] = b"RaS2"
+            header[4:14] = b"PwgRaster\0"
             import struct
             struct.pack_into(">II", header, 376, 4961, 7016)
-            struct.pack_into(">II", header, 388, 8, 8)
-            struct.pack_into(">I", header, 404, 18)
+            struct.pack_into(">II", header, 388, 8, 8 if mono else 24)
+            struct.pack_into(">I", header, 404, 18 if mono else 19)
             Path(output).write_bytes(header)
             return ""
 
@@ -233,8 +455,65 @@ class CupsParsingTests(TestCase):
             self.assertIn("-dPDFFitPage", args)
             self.assertIn("-dDEVICEWIDTHPOINTS=595.28", args)
             self.assertIn("-dDEVICEHEIGHTPOINTS=841.89", args)
-            self.assertIn("<</cupsColorSpace 18 /cupsBitsPerColor 8 /cupsBitsPerPixel 8 /cupsColorOrder 0>>setpagedevice", args)
+            self.assertIn("-dcupsColorSpace=18", args)
+            self.assertIn("-dcupsBitsPerColor=8", args)
+            self.assertIn("-dcupsColorOrder=0", args)
+            self.assertNotIn("-c", args)
             output.unlink(missing_ok=True)
+            output = _convert_pdf(Path(source.name), "image/pwg-raster", {
+                "media": "iso_a4_210x297mm", "printer-resolution": "600dpi",
+                "print-color-mode": "color",
+            })
+            args = run.call_args.args[0]
+            self.assertIn("-dcupsColorSpace=19", args)
+            self.assertIn("-dcupsBitsPerColor=8", args)
+            self.assertIn("-dcupsColorOrder=0", args)
+            self.assertNotIn("-c", args)
+            output.unlink(missing_ok=True)
+        finally:
+            os.unlink(source.name)
+
+    def test_pwg_duplex_header_matches_requested_binding_edge(self):
+        source = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        source.close()
+        document = fitz.open()
+        for _ in range(2):
+            page = document.new_page(width=595.28, height=841.89)
+            page.draw_rect(fitz.Rect(20, 20, 70, 70), fill=(0, 0, 0))
+        document.save(source.name)
+        document.close()
+        import struct
+        try:
+            for sides, expected in (
+                ("one-sided", (0, 0)),
+                ("two-sided-long-edge", (1, 0)),
+                ("two-sided-short-edge", (1, 1)),
+            ):
+                with self.subTest(sides=sides):
+                    output = _convert_pdf(Path(source.name), "image/pwg-raster", {
+                        "media": "iso_a4_210x297mm", "printer-resolution": "300dpi",
+                        "print-color-mode": "color", "sides": sides,
+                    }, pwg_sheet_back="rotated")
+                    try:
+                        raster = output.read_bytes()
+                        headers = [position for position in range(len(raster))
+                                   if raster.startswith(b"PwgRaster", position)]
+                        self.assertEqual(len(headers), 2)
+                        header = raster[:408]
+                        self.assertEqual((
+                            struct.unpack_from(">I", header, 276)[0],
+                            struct.unpack_from(">I", header, 372)[0],
+                        ), expected)
+                        back_transform = (-1, -1) if sides == "two-sided-long-edge" else (1, 1)
+                        self.assertEqual(struct.unpack_from(">ii", raster, headers[1] + 456), back_transform)
+                        front_pixels = raster[headers[0] + 1796:headers[1]]
+                        back_pixels = raster[headers[1] + 1796:]
+                        if sides == "two-sided-long-edge":
+                            self.assertNotEqual(front_pixels, back_pixels)
+                        else:
+                            self.assertEqual(front_pixels, back_pixels)
+                    finally:
+                        output.unlink(missing_ok=True)
         finally:
             os.unlink(source.name)
 
