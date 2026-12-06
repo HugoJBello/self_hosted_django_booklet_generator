@@ -697,6 +697,42 @@ def _transport_options(options, document_format):
     return prepared
 
 
+def _raster_copy_source(path, copies, page_ranges, collate, duplex):
+    """Expand copies before rasterizing when the printer only accepts one raster copy."""
+    if page_ranges and not SAFE_PAGE_RANGES.fullmatch(page_ranges):
+        raise CupsError("Invalid page range.")
+    temporary = tempfile.NamedTemporaryFile(prefix="print-copies-", suffix=".pdf", delete=False)
+    temporary.close()
+    output_path = Path(temporary.name)
+    try:
+        with fitz.open(path) as source, fitz.open() as output:
+            pages = []
+            for part in page_ranges.split(",") if page_ranges else [f"1-{len(source)}"]:
+                bounds = part.split("-", 1)
+                start = int(bounds[0])
+                end = int(bounds[-1])
+                if start < 1 or end < start or end > len(source):
+                    raise CupsError("Page range is outside the document.")
+                pages.extend(range(start - 1, end))
+            if collate:
+                for copy in range(copies):
+                    for page in pages:
+                        output.insert_pdf(source, from_page=page, to_page=page)
+                    # A duplex copy must not share its last sheet with the next copy.
+                    if duplex and len(pages) % 2 and copy < copies - 1:
+                        rect = source[pages[-1]].rect
+                        output.new_page(width=rect.width, height=rect.height)
+            else:
+                for page in pages:
+                    for _ in range(copies):
+                        output.insert_pdf(source, from_page=page, to_page=page)
+            output.save(output_path)
+        return output_path
+    except Exception:
+        output_path.unlink(missing_ok=True)
+        raise
+
+
 def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None):
     _validate_name(printer.name, "printer name")
     if not Path(path).is_file():
@@ -706,10 +742,20 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None):
     if document_format in {"image/pwg-raster", "image/urf"} and _resolution_dpi(merged) > 600:
         merged["printer-resolution"] = "600dpi"
     converted_path = None
+    copied_path = None
     try:
         source_path = Path(path)
         transport_options = _transport_options(merged, document_format)
         if document_format != "application/pdf":
+            if int(copies) > 1:
+                copied_path = _raster_copy_source(
+                    source_path, int(copies), page_ranges,
+                    str(merged.get("Collate", "True")).lower() != "false",
+                    merged.get("sides") in {"two-sided-long-edge", "two-sided-short-edge"},
+                )
+                source_path = copied_path
+                page_ranges = ""
+                copies = 1
             converted_path = _convert_pdf(source_path, document_format, merged, page_ranges)
             source_path = converted_path
         # Orientation and scaling have already been baked into raster formats.
@@ -748,3 +794,5 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None):
     finally:
         if converted_path:
             converted_path.unlink(missing_ok=True)
+        if copied_path:
+            copied_path.unlink(missing_ok=True)

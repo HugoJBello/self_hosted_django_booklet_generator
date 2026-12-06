@@ -17,7 +17,7 @@ from activity.models import Activity, Artifact
 from .models import Printer, PrintJob
 from .image_documents import PAPER_SIZES, image_layout
 from .services import (
-    CupsError, _convert_pdf, _normalize_urf_luminance, _select_document_format,
+    CupsError, _convert_pdf, _normalize_urf_luminance, _raster_copy_source, _select_document_format,
     _transport_options, parse_devices,
     parse_ipp_attributes, parse_option_lines, probe_printer, read_job_status,
     submit_pdf,
@@ -26,6 +26,48 @@ from .tasks import refresh_print_job, submit_print_job
 
 
 class CupsParsingTests(TestCase):
+    def test_raster_copies_keep_duplex_sets_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.pdf"
+            with fitz.open() as document:
+                for number in range(1, 4):
+                    document.new_page().insert_text((72, 72), f"Page {number}")
+                document.save(path)
+            expanded = _raster_copy_source(path, 2, "1-3", True, True)
+            try:
+                with fitz.open(expanded) as document:
+                    self.assertEqual(len(document), 7)
+                    self.assertEqual([page.get_text().strip() for page in document],
+                                     ["Page 1", "Page 2", "Page 3", "", "Page 1", "Page 2", "Page 3"])
+            finally:
+                expanded.unlink()
+
+    @patch("printmanager.services._convert_pdf")
+    @patch("printmanager.services._ipp_job_operation")
+    @patch("printmanager.services._direct_ipp_request")
+    def test_raster_multiple_copies_are_sent_as_one_ipp_copy(self, direct, operation, convert):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.pdf"
+            with fitz.open() as document:
+                document.new_page().insert_text((72, 72), "Page 1")
+                document.save(path)
+            printer = type("Printer", (), {
+                "name": "office", "device_uri": "ipp://printer/ipp/print",
+                "default_options": {}, "document_formats": ["image/urf"],
+                "preferred_document_format": "image/urf",
+            })()
+            direct.side_effect = ["", "job-id (integer) = 42\njob-uri (uri) = ipp://printer/jobs/42"]
+            operation.side_effect = ["", ""]
+            converted = Path(directory) / "converted.urf"
+            converted.touch()
+            convert.return_value = converted
+            submit_pdf(printer=printer, path=path, title="booklet.pdf", copies=4,
+                       options={"sides": "two-sided-long-edge", "Collate": "True"})
+            self.assertEqual([call.kwargs["copies"] for call in direct.call_args_list], [1, 1])
+            converted_source = convert.call_args.args[0]
+            self.assertNotEqual(converted_source, path)
+            self.assertFalse(converted_source.exists())
+
     def test_raster_transport_does_not_reapply_layout(self):
         requested = {
             "media": "iso_a4_210x297mm", "orientation-requested": "4",
