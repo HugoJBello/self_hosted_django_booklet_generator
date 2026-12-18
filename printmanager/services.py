@@ -452,60 +452,59 @@ def _encode_urf_row(row):
 
 
 def _normalize_urf_luminance(path):
-    """Convert Ghostscript DeviceW URF pixels to printer-standard W8."""
-    source = memoryview(Path(path).read_bytes())
-    if len(source) < 12 or bytes(source[:8]) != b"UNIRAST\0":
-        raise CupsError("PDF conversion produced an invalid URF document.")
-    position = 12
-    output = bytearray(source[:12])
-    pages = 0
-    while position < len(source):
-        if position + 32 > len(source):
-            raise CupsError("PDF conversion produced a truncated URF page header.")
-        header = bytearray(source[position:position + 32])
-        position += 32
-        bits, color_space = header[0], header[1]
-        width, height = struct.unpack_from(">II", header, 12)
-        if bits != 8 or color_space not in {0, 4} or not width or not height:
-            raise CupsError("PDF conversion produced an unsupported URF color format.")
-        header[1] = 0
-        output.extend(header)
-        rows_written = 0
-        while rows_written < height:
-            if position >= len(source):
-                raise CupsError("PDF conversion produced truncated URF image data.")
-            repeats = int(source[position]) + 1
-            position += 1
-            row = bytearray()
-            fill = 0
-            while len(row) < width:
-                if position >= len(source):
-                    raise CupsError("PDF conversion produced truncated URF image data.")
-                control = int(source[position])
-                position += 1
-                if control == 128:
-                    row.extend(bytes((fill,)) * (width - len(row)))
-                elif control <= 127:
+    """Relabel DeviceW as W8 without decoding/recompressing unchanged pixels.
+
+    Walk the compressed packets to find page boundaries, preserving both the
+    luminance samples and URF's implicit end-of-row fill exactly as emitted.
+    mmap avoids holding a second full copy of large print documents in RAM.
+    """
+    with Path(path).open("r+b") as document:
+        if os.fstat(document.fileno()).st_size < 12:
+            raise CupsError("PDF conversion produced an invalid URF document.")
+        with mmap.mmap(document.fileno(), 0) as source:
+            if source[:8] != b"UNIRAST\0":
+                raise CupsError("PDF conversion produced an invalid URF document.")
+            position = 12
+            pages = 0
+            while position < len(source):
+                if position + 32 > len(source):
+                    raise CupsError("PDF conversion produced a truncated URF page header.")
+                header_position = position
+                bits, color_space = source[position], source[position + 1]
+                width, height = struct.unpack_from(">II", source, position + 12)
+                if bits != 8 or color_space not in {0, 4} or not width or not height:
+                    raise CupsError("PDF conversion produced an unsupported URF color format.")
+                position += 32
+                rows = 0
+                while rows < height:
                     if position >= len(source):
                         raise CupsError("PDF conversion produced truncated URF image data.")
-                    value = int(source[position])
+                    repeats = source[position] + 1
                     position += 1
-                    row.extend(bytes((value,)) * (control + 1))
-                else:
-                    length = 257 - control
-                    if position + length > len(source):
-                        raise CupsError("PDF conversion produced truncated URF image data.")
-                    row.extend(source[position:position + length])
-                    position += length
-            if len(row) != width or rows_written + repeats > height:
-                raise CupsError("PDF conversion produced invalid URF image dimensions.")
-            output.append(repeats - 1)
-            output.extend(_encode_urf_row(row))
-            rows_written += repeats
-        pages += 1
-    if not pages:
-        raise CupsError("PDF conversion produced an empty URF document.")
-    Path(path).write_bytes(output)
+                    pixels = 0
+                    while pixels < width:
+                        if position >= len(source):
+                            raise CupsError("PDF conversion produced truncated URF image data.")
+                        control = source[position]
+                        position += 1
+                        if control == 128:
+                            pixels = width
+                        elif control <= 127:
+                            pixels += control + 1
+                            position += 1
+                        else:
+                            length = 257 - control
+                            pixels += length
+                            position += length
+                        if position > len(source):
+                            raise CupsError("PDF conversion produced truncated URF image data.")
+                    rows += repeats
+                    if pixels != width or rows > height:
+                        raise CupsError("PDF conversion produced invalid URF image dimensions.")
+                source[header_position + 1] = 0
+                pages += 1
+            if not pages:
+                raise CupsError("PDF conversion produced an empty URF document.")
 
 
 def _validate_urf_header(path, options):
@@ -896,9 +895,9 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None):
         merged["printer-resolution"] = "600dpi"
     pwg_sheet_back = ""
     use_gzip = False
-    if document_format == "image/pwg-raster":
+    if document_format in {"image/pwg-raster", "image/urf"}:
         identity = inspect_ipp_printer(printer.device_uri)
-        pwg_sheet_back = identity["pwg_sheet_back"]
+        pwg_sheet_back = identity.get("pwg_sheet_back", "")
         use_gzip = "gzip" in identity["compressions"]
     if document_format == "image/pwg-raster" and merged.get("sides", "").startswith("two-sided-"):
         if pwg_sheet_back.lower() not in {"normal", "rotated", "flipped", "manual-tumble"}:

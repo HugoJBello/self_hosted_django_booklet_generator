@@ -47,7 +47,8 @@ class CupsParsingTests(TestCase):
     @patch("printmanager.services._convert_pdf")
     @patch("printmanager.services._ipp_job_operation")
     @patch("printmanager.services._direct_ipp_request")
-    def test_raster_multiple_copies_are_sent_as_one_ipp_copy(self, direct, operation, convert):
+    @patch("printmanager.services.inspect_ipp_printer", return_value={"compressions": ["none", "gzip"]})
+    def test_raster_multiple_copies_are_sent_as_one_ipp_copy(self, inspect, direct, operation, convert):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "source.pdf"
             with fitz.open() as document:
@@ -195,6 +196,28 @@ class CupsParsingTests(TestCase):
             self.assertEqual(normalized[44:], bytes((0, 253, 255, 0, 128, 255)))
         finally:
             os.unlink(handle.name)
+
+    def test_urf_normalization_preserves_packets_and_multiple_pages(self):
+        import struct
+        header = bytearray(32)
+        header[0:2] = bytes((8, 4))
+        struct.pack_into(">II", header, 12, 4, 2)
+        # Two repeated rows with an implicit fill; a second page uses a run.
+        first = bytes((1, 128))
+        second = bytes((1, 3, 73))
+        original = b"UNIRAST\0\0\0\0\0" + header + first + header + second
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.urf"
+            path.write_bytes(original)
+            _normalize_urf_luminance(path)
+            expected = bytearray(original)
+            expected[13] = expected[12 + 32 + len(first) + 1] = 0
+            self.assertEqual(path.read_bytes(), expected)
+            _normalize_urf_luminance(path)
+            self.assertEqual(path.read_bytes(), expected)
+            path.write_bytes(original[:-1])
+            with self.assertRaises(CupsError):
+                _normalize_urf_luminance(path)
 
     def test_color_urf_conversion_uses_printer_supported_rgb24(self):
         source = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
