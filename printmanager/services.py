@@ -1,8 +1,6 @@
-import gzip
 import mmap
 import os
 import re
-import shutil
 import struct
 import subprocess
 import tempfile
@@ -699,6 +697,9 @@ def _ipp_job_operation(*, printer, job_uri, operation, source_path=None, documen
         body += [
             f"ATTR mimeMediaType document-format {_ipp_value(document_format, 'document format')}",
             *([f"ATTR keyword compression {_ipp_value(compression, 'compression')}"] if compression else []),
+            # cupsFileRead transparently decompresses FILE inputs. Compression
+            # must be enabled in ipptool, not only declared in the IPP ticket.
+            *([f"COMPRESSION {_ipp_value(compression, 'compression')}"] if compression else []),
             "ATTR boolean last-document true",
         ]
         escaped_path = str(source_path).replace("\\", "\\\\").replace('"', '\\"')
@@ -923,7 +924,7 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None, 
         if pwg_sheet_back.lower() not in {"normal", "rotated", "flipped", "manual-tumble"}:
             raise CupsError("The printer did not report a supported PWG Raster back-side orientation.")
     converted_path = None
-    compressed_path = None
+    compression = None
     copied_path = None
     try:
         source_path = Path(path)
@@ -941,13 +942,7 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None, 
             converted_path = _convert_pdf(source_path, document_format, merged, page_ranges, pwg_sheet_back, progress=progress)
             source_path = converted_path
             if use_gzip and converted_path.stat().st_size > PWG_GZIP_MIN_BYTES:
-                progress("Compressing printer data without quality loss.")
-                compressed = tempfile.NamedTemporaryFile(prefix="print-", suffix=".pwg.gz", delete=False)
-                compressed_path = Path(compressed.name)
-                compressed.close()
-                with converted_path.open("rb") as original, gzip.open(compressed_path, "wb", compresslevel=1) as packed:
-                    shutil.copyfileobj(original, packed, length=1024 * 1024)
-                source_path = compressed_path
+                compression = "gzip"
         # Orientation and scaling have already been baked into raster formats.
         # Reapplying them in IPP can rotate the bitmap outside the physical
         # imageable area on otherwise successful driverless jobs.
@@ -976,7 +971,7 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None, 
             _ipp_job_operation(
                 printer=printer, job_uri=job_uri.group(1), operation="Send-Document",
                 source_path=source_path, document_format=document_format,
-                compression="gzip" if compressed_path else None,
+                compression=compression,
             )
         except Exception:
             try:
@@ -987,8 +982,6 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None, 
         accepted = f"IPP job {job_id.group(1)} accepted by {printer.name}"
         return accepted, merged, effective, job_uri.group(1)
     finally:
-        if compressed_path:
-            compressed_path.unlink(missing_ok=True)
         if converted_path:
             converted_path.unlink(missing_ok=True)
         if copied_path:

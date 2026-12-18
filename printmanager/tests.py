@@ -1,4 +1,3 @@
-import gzip
 import io
 import os
 import json
@@ -82,6 +81,7 @@ class CupsParsingTests(TestCase):
             compression="gzip",
         )
         self.assertIn("ATTR keyword compression gzip", templates[0])
+        self.assertIn("COMPRESSION gzip", templates[0])
         self.assertIn("ATTR mimeMediaType document-format image/pwg-raster", templates[0])
 
     @override_settings(CUPS_SUBMISSION_TIMEOUT=1800, CUPS_CONVERSION_TIMEOUT=300)
@@ -428,7 +428,7 @@ class CupsParsingTests(TestCase):
                     _, merged, _, _ = submit_pdf(printer=printer, path=source.name, title="booklet.pdf")
                     compression, transmitted = sent[-1]
                     self.assertEqual(compression, "gzip" if expected_gzip else None)
-                    self.assertEqual(gzip.decompress(transmitted) if expected_gzip else transmitted, payload)
+                    self.assertEqual(transmitted, payload)
                     self.assertEqual(merged["printer-resolution"], "600dpi")
                     self.assertEqual(convert.call_args.args[2]["printer-resolution"], "600dpi")
         finally:
