@@ -682,7 +682,7 @@ def _direct_ipp_request(*, printer, source_path, title, copies, document_format,
 
 
 def _ipp_job_operation(*, printer, job_uri, operation, source_path=None, document_format=None,
-                       compression=None, timeout=None):
+                       compression=None, timeout=None, transfer_length=False):
     operation_timeout = timeout if timeout is not None else (
         settings.CUPS_SUBMISSION_TIMEOUT if operation == "Send-Document"
         else settings.CUPS_CONVERSION_TIMEOUT
@@ -700,7 +700,7 @@ def _ipp_job_operation(*, printer, job_uri, operation, source_path=None, documen
             # cupsFileRead transparently decompresses FILE inputs. Compression
             # must be enabled in ipptool, not only declared in the IPP ticket.
             *([f"COMPRESSION {_ipp_value(compression, 'compression')}"] if compression else []),
-            *(["TRANSFER length"] if not compression else []),
+            *(["TRANSFER length"] if transfer_length else []),
             "ATTR boolean last-document true",
         ]
         escaped_path = str(source_path).replace("\\", "\\\\").replace('"', '\\"')
@@ -917,15 +917,14 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None, 
         merged["printer-resolution"] = "600dpi"
     pwg_sheet_back = ""
     use_gzip = False
+    use_content_length = False
     if document_format in {"image/pwg-raster", "image/urf"}:
         identity = inspect_ipp_printer(printer.device_uri)
         pwg_sheet_back = identity.get("pwg_sheet_back", "")
-        # Brother firmware can advertise gzip but stop reading compressed URF
-        # uploads. Use a known Content-Length and native URF compression there.
-        use_gzip = "gzip" in identity["compressions"] and not (
-            document_format == "image/urf"
-            and identity.get("model", "").lower().startswith("brother")
-        )
+        # Restrict the firmware workaround to the affected model. Other
+        # printers retain their normal compression and transfer behavior.
+        use_content_length = identity.get("model", "").lower().startswith("brother mfc-l2800dw")
+        use_gzip = "gzip" in identity["compressions"] and not use_content_length
     if document_format == "image/pwg-raster" and merged.get("sides", "").startswith("two-sided-"):
         if pwg_sheet_back.lower() not in {"normal", "rotated", "flipped", "manual-tumble"}:
             raise CupsError("The printer did not report a supported PWG Raster back-side orientation.")
@@ -977,7 +976,7 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None, 
             _ipp_job_operation(
                 printer=printer, job_uri=job_uri.group(1), operation="Send-Document",
                 source_path=source_path, document_format=document_format,
-                compression=compression,
+                compression=compression, transfer_length=use_content_length,
             )
         except Exception:
             try:

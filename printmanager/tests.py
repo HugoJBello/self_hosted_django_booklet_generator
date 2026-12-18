@@ -113,6 +113,7 @@ class CupsParsingTests(TestCase):
                 _ipp_job_operation(
                     printer=printer, job_uri=job_uri, operation=operation,
                     source_path="/tmp/document.urf", document_format="image/urf",
+                    transfer_length=operation == "Send-Document",
                 )
                 request = requests[-1]
                 if operation == "Send-Document":
@@ -413,6 +414,7 @@ class CupsParsingTests(TestCase):
         def record_operation(**kwargs):
             if kwargs["operation"] == "Send-Document":
                 sent.append((kwargs["compression"], Path(kwargs["source_path"]).read_bytes()))
+                self.assertEqual(kwargs["transfer_length"], printer_model.startswith("Brother MFC-L2800DW"))
             return "sides (keyword) = two-sided-long-edge"
 
         operation.side_effect = record_operation
@@ -422,12 +424,15 @@ class CupsParsingTests(TestCase):
                 (["none", "gzip"], b"small", False, "", "image/pwg-raster"),
                 (["none"], b"PwgRaster" * 4, False, "", "image/pwg-raster"),
                 (["none", "gzip"], b"Unirast" * 4, False, "Brother MFC-L2800DW", "image/urf"),
+                (["none", "gzip"], b"PwgRaster" * 4, False, "Brother MFC-L2800DW", "image/pwg-raster"),
+                (["none", "gzip"], b"Unirast" * 4, True, "Brother HL-L2445DW", "image/urf"),
             ):
                 with self.subTest(compressions=compressions, payload=payload):
                     converted = tempfile.NamedTemporaryFile(suffix=".pwg", delete=False)
                     converted.write(payload)
                     converted.close()
                     convert.return_value = Path(converted.name)
+                    printer_model = model
                     printer.document_formats = [document_format]
                     printer.preferred_document_format = document_format
                     inspect.return_value = {"pwg_sheet_back": "rotated", "compressions": compressions, "model": model}
