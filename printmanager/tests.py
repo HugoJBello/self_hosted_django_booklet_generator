@@ -70,6 +70,30 @@ class CupsParsingTests(TestCase):
             self.assertNotEqual(converted_source, path)
             self.assertFalse(converted_source.exists())
 
+    @patch("printmanager.services._convert_pdf")
+    @patch("printmanager.services._direct_ipp_request")
+    @patch("printmanager.services.inspect_ipp_printer")
+    def test_full_or_closed_printer_is_rejected_before_rendering(self, inspect, direct, convert):
+        printer = type("Printer", (), {
+            "name": "office", "device_uri": "ipp://printer/ipp/print",
+            "default_options": {}, "document_formats": ["image/urf"],
+            "preferred_document_format": "image/urf",
+        })()
+        for identity, message in (
+            ({"state_reasons": ["spool-area-full-report"]}, "spool memory is full"),
+            ({"accepting_jobs": False}, "not accepting print jobs"),
+        ):
+            with self.subTest(identity=identity), tempfile.NamedTemporaryFile(suffix=".pdf") as source:
+                inspect.return_value = identity
+                with self.assertRaisesMessage(CupsError, message):
+                    submit_pdf(printer=printer, path=source.name, title="book.pdf")
+                convert.assert_not_called()
+                direct.assert_not_called()
+        parsed = parse_ipp_attributes("printer-is-accepting-jobs (boolean) = false\n"
+                                      "printer-state-reasons (keyword) = spool-area-full-report")
+        self.assertIs(parsed["accepting_jobs"], False)
+        self.assertEqual(parsed["alerts"][0]["title"], "Printer memory is full")
+
     @patch("printmanager.services._run")
     def test_ipp_send_document_declares_lossless_compression(self, run):
         templates = []
@@ -113,12 +137,8 @@ class CupsParsingTests(TestCase):
                 _ipp_job_operation(
                     printer=printer, job_uri=job_uri, operation=operation,
                     source_path="/tmp/document.urf", document_format="image/urf",
-                    transfer_length=operation == "Send-Document",
                 )
                 request = requests[-1]
-                if operation == "Send-Document":
-                    self.assertIn("TRANSFER length", request)
-                    self.assertNotIn("COMPRESSION gzip", request)
                 self.assertIn(f"ATTR uri job-uri {job_uri}", request)
                 self.assertNotIn("ATTR uri printer-uri", request)
 
@@ -414,28 +434,21 @@ class CupsParsingTests(TestCase):
         def record_operation(**kwargs):
             if kwargs["operation"] == "Send-Document":
                 sent.append((kwargs["compression"], Path(kwargs["source_path"]).read_bytes()))
-                self.assertEqual(kwargs["transfer_length"], printer_model.startswith("Brother MFC-L2800DW"))
             return "sides (keyword) = two-sided-long-edge"
 
         operation.side_effect = record_operation
         try:
-            for compressions, payload, expected_gzip, model, document_format in (
-                (["none", "gzip"], b"PwgRaster" * 4, True, "", "image/pwg-raster"),
-                (["none", "gzip"], b"small", False, "", "image/pwg-raster"),
-                (["none"], b"PwgRaster" * 4, False, "", "image/pwg-raster"),
-                (["none", "gzip"], b"Unirast" * 4, False, "Brother MFC-L2800DW", "image/urf"),
-                (["none", "gzip"], b"PwgRaster" * 4, False, "Brother MFC-L2800DW", "image/pwg-raster"),
-                (["none", "gzip"], b"Unirast" * 4, True, "Brother HL-L2445DW", "image/urf"),
+            for compressions, payload, expected_gzip in (
+                (["none", "gzip"], b"PwgRaster" * 4, True),
+                (["none", "gzip"], b"small", False),
+                (["none"], b"PwgRaster" * 4, False),
             ):
                 with self.subTest(compressions=compressions, payload=payload):
                     converted = tempfile.NamedTemporaryFile(suffix=".pwg", delete=False)
                     converted.write(payload)
                     converted.close()
                     convert.return_value = Path(converted.name)
-                    printer_model = model
-                    printer.document_formats = [document_format]
-                    printer.preferred_document_format = document_format
-                    inspect.return_value = {"pwg_sheet_back": "rotated", "compressions": compressions, "model": model}
+                    inspect.return_value = {"pwg_sheet_back": "rotated", "compressions": compressions}
                     _, merged, _, _ = submit_pdf(printer=printer, path=source.name, title="booklet.pdf")
                     compression, transmitted = sent[-1]
                     self.assertEqual(compression, "gzip" if expected_gzip else None)

@@ -176,6 +176,7 @@ def parse_ipp_attributes(output, uri=""):
         "location": raw.get("printer-location", ""),
         "model": raw.get("printer-make-and-model", ""),
         "state": raw.get("printer-state", ""),
+        "accepting_jobs": {"true": True, "false": False}.get(raw.get("printer-is-accepting-jobs", "").lower()),
         "options": options,
         "defaults": {name: spec["selected"] for name, spec in options.items() if spec.get("selected")},
         "document_formats": values("document-format-supported"),
@@ -203,6 +204,7 @@ def _printer_alerts(reasons, raw=None):
     """Turn standard IPP printer-state-reasons into actionable UI alerts."""
     raw = raw or {}
     known = (
+        (("spool-area-full",), "Printer memory is full", "Cancel retained jobs on the printer or restart it before retrying.", "danger", "bi-exclamation-octagon-fill"),
         (("media-jam",), "Paper jam", "Remove the jammed paper and check the paper path.", "danger", "bi-exclamation-octagon-fill"),
         (("media-empty", "media-needed"), "Out of paper", "Load paper in the requested tray.", "danger", "bi-file-earmark-x-fill"),
         (("toner-empty", "marker-supply-empty"), "Toner is empty", "Replace the empty toner or ink supply.", "danger", "bi-droplet-fill"),
@@ -682,7 +684,7 @@ def _direct_ipp_request(*, printer, source_path, title, copies, document_format,
 
 
 def _ipp_job_operation(*, printer, job_uri, operation, source_path=None, document_format=None,
-                       compression=None, timeout=None, transfer_length=False):
+                       compression=None, timeout=None):
     operation_timeout = timeout if timeout is not None else (
         settings.CUPS_SUBMISSION_TIMEOUT if operation == "Send-Document"
         else settings.CUPS_CONVERSION_TIMEOUT
@@ -700,7 +702,6 @@ def _ipp_job_operation(*, printer, job_uri, operation, source_path=None, documen
             # cupsFileRead transparently decompresses FILE inputs. Compression
             # must be enabled in ipptool, not only declared in the IPP ticket.
             *([f"COMPRESSION {_ipp_value(compression, 'compression')}"] if compression else []),
-            *(["TRANSFER length"] if transfer_length else []),
             "ATTR boolean last-document true",
         ]
         escaped_path = str(source_path).replace("\\", "\\\\").replace('"', '\\"')
@@ -917,14 +918,18 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None, 
         merged["printer-resolution"] = "600dpi"
     pwg_sheet_back = ""
     use_gzip = False
-    use_content_length = False
     if document_format in {"image/pwg-raster", "image/urf"}:
         identity = inspect_ipp_printer(printer.device_uri)
+        reasons = identity.get("state_reasons", [])
+        if any(reason.startswith("spool-area-full") for reason in reasons):
+            raise CupsError(
+                "The printer reports that its spool memory is full (spool-area-full). "
+                "Cancel retained jobs on the printer or restart it before retrying."
+            )
+        if identity.get("accepting_jobs") is False:
+            raise CupsError("The printer is not accepting print jobs. Check its control panel before retrying.")
         pwg_sheet_back = identity.get("pwg_sheet_back", "")
-        # Restrict the firmware workaround to the affected model. Other
-        # printers retain their normal compression and transfer behavior.
-        use_content_length = identity.get("model", "").lower().startswith("brother mfc-l2800dw")
-        use_gzip = "gzip" in identity["compressions"] and not use_content_length
+        use_gzip = "gzip" in identity["compressions"]
     if document_format == "image/pwg-raster" and merged.get("sides", "").startswith("two-sided-"):
         if pwg_sheet_back.lower() not in {"normal", "rotated", "flipped", "manual-tumble"}:
             raise CupsError("The printer did not report a supported PWG Raster back-side orientation.")
@@ -976,7 +981,7 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None, 
             _ipp_job_operation(
                 printer=printer, job_uri=job_uri.group(1), operation="Send-Document",
                 source_path=source_path, document_format=document_format,
-                compression=compression, transfer_length=use_content_length,
+                compression=compression,
             )
         except Exception:
             try:
