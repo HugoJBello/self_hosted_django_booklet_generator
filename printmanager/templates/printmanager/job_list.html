@@ -9,6 +9,7 @@
   .print-job-thumb-placeholder { color: var(--bs-secondary-color); font-size: 1.75rem; }
   .print-job-details pre { max-height: 12rem; overflow: auto; }
   .print-job-actions { min-width: 0; }
+  [data-job-busy][hidden] { display: none !important; }
   @media (max-width: 991.98px) {
     .print-job-body { grid-template-columns: 76px minmax(0, 1fr); align-items: start; }
     .print-job-actions { grid-column: 1 / -1; }
@@ -26,11 +27,11 @@
     <div class="d-flex flex-wrap gap-2"><a class="btn btn-outline-secondary" href="{% url 'printmanager:jobs' %}{% if selected_printer %}?printer={{ selected_printer }}{% endif %}"><i class="bi bi-arrow-repeat"></i> Refresh</a><a class="btn btn-primary" href="{% url 'printmanager:print' %}">Print more</a></div>
   </div>
   {% for item in printer_statuses %}{% include "printmanager/_printer_alerts.html" with status=item printer=item.printer %}{% endfor %}
-  <div class="row g-3 mb-4">{% for label,value in counts.items %}<div class="col-6 col-lg-3"><div class="card shadow-sm border-0 rounded-4"><div class="card-body"><small class="text-muted text-capitalize">{{ label }}</small><div class="h3 mb-0">{{ value }}</div></div></div></div>{% endfor %}</div>
+  <div class="row g-3 mb-4">{% for label,value in counts.items %}<div class="col-6 col-lg-3"><div class="card shadow-sm border-0 rounded-4"><div class="card-body"><small class="text-muted text-capitalize">{{ label }}</small><div class="h3 mb-0" data-count="{{ label }}">{{ value }}</div></div></div></div>{% endfor %}</div>
   <div class="d-flex flex-wrap gap-2 mb-3"><a class="btn btn-sm {% if not selected_printer %}btn-primary{% else %}btn-outline-secondary{% endif %}" href="{% url 'printmanager:jobs' %}">All printers</a>{% for item in printer_statuses %}<a class="btn btn-sm {% if selected_printer == item.printer.pk|stringformat:'s' %}btn-primary{% else %}btn-outline-secondary{% endif %}" href="?printer={{ item.printer.pk }}"><span class="{% if item.connected %}text-success{% else %}text-danger{% endif %}">●</span> {{ item.printer }} · {{ item.label }}</a>{% endfor %}</div>
   <div class="d-grid gap-3">
     {% for job in jobs %}
-    <article class="card shadow-sm print-job-card">
+    <article class="card shadow-sm print-job-card" data-job-id="{{ job.pk }}">
       <div class="card-body p-3 p-md-4 print-job-body">
         {% if job.document_available %}
         <button class="print-job-thumb pdf-preview-trigger" type="button" data-pdf-preview="{% url 'printmanager:job_preview' job.pk %}" data-pdf-download="{% url 'printmanager:job_document' job.pk %}?download=1" data-pdf-name="{{ job.document_name }}" aria-label="Preview {{ job.document_name }}"><img src="{% url 'printmanager:job_thumbnail' job.pk %}" alt="First page of {{ job.document_name }}" loading="lazy" data-job-thumbnail></button>
@@ -38,11 +39,11 @@
         <div class="print-job-thumb"><span class="print-job-thumb-placeholder" aria-hidden="true"><i class="bi bi-file-earmark-pdf"></i></span></div>
         {% endif %}
         <div class="min-w-0">
-          <div class="d-flex flex-wrap align-items-center gap-2 mb-2"><span class="badge {% if job.status == 'completed' %}text-bg-success{% elif job.status == 'processing' %}text-bg-primary{% elif job.status == 'error' %}text-bg-danger{% else %}text-bg-warning{% endif %}">{% if job.status == "queued" and job.started_at and not job.job_uri %}Preparing / sending{% else %}{{ job.get_status_display }}{% endif %}</span><span class="badge text-bg-light border">{{ job.printer }}</span></div>
+          <div class="d-flex flex-wrap align-items-center gap-2 mb-2"><span data-job-label class="badge {% if job.status == 'completed' %}text-bg-success{% elif job.status == 'processing' %}text-bg-primary{% elif job.status == 'error' %}text-bg-danger{% else %}text-bg-warning{% endif %}">{% if job.status == "queued" and job.started_at and not job.job_uri %}Preparing / sending{% else %}{{ job.get_status_display }}{% endif %}</span><span class="badge text-bg-light border">{{ job.printer }}</span></div>
           <h2 class="h5 text-break mb-1">{{ job.document_name }}</h2>
-          <div class="small text-muted d-flex flex-wrap column-gap-3 row-gap-1"><span><i class="bi bi-person me-1"></i>{{ job.owner.username }}</span><time datetime="{{ job.created_at|date:'c' }}"><i class="bi bi-calendar3 me-1"></i>{{ job.created_at|date:"d/m/Y H:i:s" }}</time><span><i class="bi bi-hash me-1"></i>{{ job.cups_job_id|default:"No printer ID" }}</span>{% if job.last_checked_at %}<span>Checked {{ job.last_checked_at|timesince }} ago</span>{% endif %}</div>
-          {% if job.status == "queued" and job.started_at and not job.job_uri %}<div class="progress my-2" role="status" aria-label="Preparing print document"><div class="progress-bar progress-bar-striped progress-bar-animated w-100">Preparing document…</div></div>{% endif %}
-          <div class="print-job-details mt-2">{% if job.error_message %}<div class="small text-danger">{{ job.error_message }}</div>{% endif %}{% if job.status_detail %}<div class="small">{{ job.status_detail }}</div>{% endif %}<details class="small mt-1"><summary class="text-muted">Options and IPP details</summary><pre class="bg-light p-2 rounded mt-2 text-wrap">Requested: {{ job.options }}
+          <div class="small text-muted d-flex flex-wrap column-gap-3 row-gap-1"><span><i class="bi bi-person me-1"></i>{{ job.owner.username }}</span><time datetime="{{ job.created_at|date:'c' }}"><i class="bi bi-calendar3 me-1"></i>{{ job.created_at|date:"d/m/Y H:i:s" }}</time><span data-job-printer>{{ job.cups_job_id|default:"No printer ID" }}</span><span data-job-checked>{% if job.last_checked_at %}Checked {{ job.last_checked_at|timesince }} ago{% endif %}</span><span data-job-elapsed></span></div>
+          <div data-job-busy class="progress my-2" role="status" aria-label="Print document activity" {% if job.status != "queued" or not job.started_at %}hidden{% endif %}><div class="progress-bar progress-bar-striped progress-bar-animated w-100">Processing…</div></div>
+          <div class="print-job-details mt-2"><div data-job-error class="small text-danger">{{ job.error_message }}</div><div data-job-detail class="small" aria-live="polite">{% if job.status_detail != "none" %}{{ job.status_detail }}{% else %}Waiting for the printer.{% endif %}</div><details class="small mt-1"><summary class="text-muted">Options and IPP details</summary><pre data-job-options class="bg-light p-2 rounded mt-2 text-wrap">Requested: {{ job.options }}
 Effective: {{ job.effective_options }}
 Status: {{ job.status_data }}</pre></details></div>
         </div>
@@ -52,6 +53,57 @@ Status: {{ job.status_data }}</pre></details></div>
     {% empty %}<div class="card shadow-sm"><div class="card-body text-center text-muted py-5">No print jobs match this view.</div></div>{% endfor %}
   </div>
 </div>
-{% if counts.queued or counts.processing %}<script>setTimeout(() => location.reload(), 3000)</script>{% endif %}
+<p class="small text-muted mt-3" data-live-status role="status">Updating print status…</p>
+<script>
+(() => {
+  const endpoint = new URL("{% url 'printmanager:job_updates' %}", location.origin);
+  endpoint.search = location.search;
+  const indicator = document.querySelector('[data-live-status]');
+  let timer;
+  let inFlight = false;
+  const setText = (card, selector, text) => {
+    const node = card.querySelector(selector);
+    if (node.textContent !== text) node.textContent = text;
+  };
+  async function update() {
+    clearTimeout(timer);
+    if (document.hidden || inFlight) return;
+    inFlight = true;
+    try {
+      const response = await fetch(endpoint, {headers: {'Accept': 'application/json'}, cache: 'no-store', signal: AbortSignal.timeout(10000)});
+      if (response.status === 401 || response.redirected) {
+        indicator.textContent = 'Session expired. Sign in again to update status.';
+        return;
+      }
+      if (!response.ok) throw new Error('Status unavailable');
+      const data = await response.json();
+      for (const job of data.jobs) {
+        const card = document.querySelector(`[data-job-id="${job.id}"]`);
+        if (!card) continue;
+        setText(card, '[data-job-label]', job.label);
+        card.querySelector('[data-job-label]').className = 'badge ' + ({completed: 'text-bg-success', processing: 'text-bg-primary', error: 'text-bg-danger'}[job.status] || 'text-bg-warning');
+        setText(card, '[data-job-detail]', job.detail);
+        setText(card, '[data-job-error]', job.error);
+        setText(card, '[data-job-printer]', job.printer_id);
+        setText(card, '[data-job-elapsed]', job.elapsed);
+        setText(card, '[data-job-options]', job.options);
+        setText(card, '[data-job-checked]', job.checked ? 'Checked ' + new Date(job.checked).toLocaleTimeString() : '');
+        card.querySelector('[data-job-busy]').hidden = !job.busy;
+      }
+      for (const [key, count] of Object.entries(data.counts)) {
+        document.querySelector(`[data-count="${key}"]`).textContent = count;
+      }
+      indicator.textContent = 'Live status · updated ' + new Date().toLocaleTimeString();
+    } catch (error) {
+      indicator.textContent = 'Connection interrupted. Retrying automatically…';
+    } finally {
+      inFlight = false;
+    }
+    timer = setTimeout(update, 3000);
+  }
+  document.addEventListener('visibilitychange', () => {if (!document.hidden) update(); else clearTimeout(timer);});
+  update();
+})();
+</script>
 <script>(()=>{document.querySelectorAll('[data-job-thumbnail]').forEach(image=>{const sync=()=>image.parentElement.classList.toggle('is-landscape',image.naturalWidth>image.naturalHeight);image.complete?sync():image.addEventListener('load',sync,{once:true})})})();</script>
 {% endblock %}

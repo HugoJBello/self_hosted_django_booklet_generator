@@ -470,6 +470,73 @@ def job_list(request):
     return render(request, "printmanager/job_list.html", {"jobs": recent, "printers": printers, "printer_statuses": statuses, "selected_printer": printer_id, "counts": counts, "highlight": request.GET.get("highlight", "")})
 
 
+def _active_print_submissions():
+    """Read RQ activity without adding work to the print queue."""
+    from rq.job import Job
+    try:
+        queue = django_rq.get_queue("default")
+        ids = queue.connection.zrange(queue.started_job_registry.key, 0, 99)
+        ids = [value.decode() if isinstance(value, bytes) else value for value in ids]
+        tasks = Job.fetch_many(ids, connection=queue.connection) if ids else []
+        return {
+            task.args[0] for task in tasks
+            if task and task.func_name == "printmanager.tasks.submit_print_job" and task.args
+        }
+    except Exception:
+        return set()
+
+
+def _job_live_data(job, active_submissions):
+    active = job.status in {"queued", "processing"}
+    sending = active and bool(job.job_uri) and job.pk in active_submissions
+    preparing = active and bool(job.started_at) and not job.job_uri
+    detail = job.status_detail
+    if sending:
+        label = "Sending"
+        detail = "Sending document; waiting for the printer to confirm reception."
+    elif preparing:
+        label = "Preparing"
+    else:
+        label = job.get_status_display()
+    if not detail or detail.lower() == "none":
+        detail = {
+            "queued": "Waiting in the printer queue.",
+            "processing": "The printer is processing the document.",
+            "completed": "Printing completed.",
+            "canceled": "Printing canceled.",
+        }.get(job.status, "")
+    raw_pages = str(job.status_data.get("job-impressions-completed", ""))
+    pages = int(raw_pages) if raw_pages.isdecimal() else None
+    if job.status == "processing" and pages is not None:
+        detail += f" Printed impressions: {pages}."
+    elapsed = ""
+    if active and job.started_at:
+        seconds = max(0, int((timezone.now() - job.started_at).total_seconds()))
+        elapsed = f"Elapsed: {seconds // 60}m {seconds % 60}s"
+    return {
+        "id": job.pk, "status": job.status, "label": label, "detail": detail,
+        "error": job.error_message, "printer_id": job.cups_job_id or "No printer ID",
+        "active": active, "busy": preparing or sending, "elapsed": elapsed,
+        "checked": job.last_checked_at.isoformat() if job.last_checked_at else "",
+        "options": f"Requested: {job.options}\nEffective: {job.effective_options}\nStatus: {job.status_data}",
+    }
+
+
+@never_cache
+def job_updates(request):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Sign in to view print jobs."}, status=401)
+    jobs = _visible_jobs(request)
+    printer_id = request.GET.get("printer", "")
+    if printer_id.isdigit():
+        jobs = jobs.filter(printer_id=printer_id)
+    active_submissions = _active_print_submissions()
+    return JsonResponse({
+        "jobs": [_job_live_data(job, active_submissions) for job in jobs[:100]],
+        "counts": {key: jobs.filter(status=key).count() for key in ("queued", "processing", "completed", "error")},
+    })
+
+
 def job_document(request, pk):
     job = _job_document(request, pk)
     response = FileResponse(

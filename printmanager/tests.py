@@ -597,6 +597,60 @@ class PrintingViewsTests(TestCase):
         self.connection = patch("printmanager.views.django_rq.get_connection").start().return_value
         self.addCleanup(patch.stopall)
 
+    @patch("printmanager.views._active_print_submissions", return_value=set())
+    def test_job_updates_respect_owner_and_printer_filter(self, active):
+        first = PrintJob.objects.create(owner=self.user, printer=self.printer,
+            document_name="mine.pdf", document_path="/tmp/mine.pdf", status="queued", status_detail="none")
+        PrintJob.objects.create(owner=self.other, printer=self.printer,
+            document_name="private.pdf", document_path="/tmp/private.pdf", status="queued")
+        url = reverse("printmanager:job_updates")
+        self.client.force_login(self.user)
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([job["id"] for job in response.json()["jobs"]], [first.pk])
+        self.assertEqual(response.json()["jobs"][0]["detail"], "Waiting in the printer queue.")
+        self.assertEqual(response.json()["counts"]["queued"], 1)
+        self.assertEqual(self.client.get(url, {"printer": self.printer.pk + 1}).json()["jobs"], [])
+        self.client.force_login(self.admin)
+        self.assertEqual(len(self.client.get(url).json()["jobs"]), 2)
+        self.queue.enqueue.assert_not_called()
+        self.availability.assert_not_called()
+
+    @patch("rq.job.Job.fetch_many")
+    def test_upload_activity_lookup_does_not_clean_or_modify_rq(self, fetch):
+        from types import SimpleNamespace
+        from .views import _active_print_submissions
+        self.queue.connection.zrange.return_value = [b"submission"]
+        fetch.return_value = [SimpleNamespace(func_name="printmanager.tasks.submit_print_job", args=(88,))]
+        self.assertEqual(_active_print_submissions(), {88})
+        fetch.assert_called_once_with(["submission"], connection=self.queue.connection)
+        self.queue.started_job_registry.get_job_ids.assert_not_called()
+        self.queue.enqueue.assert_not_called()
+
+    def test_job_updates_require_authentication(self):
+        self.assertIn(self.client.get(reverse("printmanager:job_updates")).status_code, (302, 401))
+
+    @patch("printmanager.views._active_print_submissions")
+    def test_job_updates_show_upload_activity_and_printed_impressions(self, active):
+        from django.utils import timezone
+        job = PrintJob.objects.create(owner=self.user, printer=self.printer,
+            document_name="sending.pdf", document_path="/tmp/sending.pdf", status="queued",
+            status_detail="none", job_uri="ipp://printer/jobs/2", started_at=timezone.now())
+        active.return_value = {job.pk}
+        self.client.force_login(self.user)
+        data = self.client.get(reverse("printmanager:job_updates")).json()["jobs"][0]
+        self.assertEqual(data["label"], "Sending")
+        self.assertTrue(data["busy"])
+        self.assertIn("confirm reception", data["detail"])
+        self.assertTrue(data["elapsed"])
+        job.status = "processing"
+        job.status_data = {"job-impressions-completed": "12"}
+        job.save()
+        active.return_value = set()
+        data = self.client.get(reverse("printmanager:job_updates")).json()["jobs"][0]
+        self.assertIn("Printed impressions: 12", data["detail"])
+        self.assertFalse(data["busy"])
+
     def test_only_staff_can_configure_printers(self):
         self.client.force_login(self.user)
         response = self.client.get(reverse("printmanager:printers"))
