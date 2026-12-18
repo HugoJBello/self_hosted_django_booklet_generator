@@ -685,6 +685,10 @@ def _direct_ipp_request(*, printer, source_path, title, copies, document_format,
 
 def _ipp_job_operation(*, printer, job_uri, operation, source_path=None, document_format=None,
                        compression=None, timeout=None):
+    operation_timeout = timeout if timeout is not None else (
+        settings.CUPS_SUBMISSION_TIMEOUT if operation == "Send-Document"
+        else settings.CUPS_CONVERSION_TIMEOUT
+    )
     body = [
         "{", f'NAME "{operation}"', f"OPERATION {operation}",
         "GROUP operation-attributes-tag", "ATTR charset attributes-charset utf-8",
@@ -707,8 +711,8 @@ def _ipp_job_operation(*, printer, job_uri, operation, source_path=None, documen
         template.write("\n".join(body))
         template.close()
         return _run(
-            ["ipptool", "-tv", printer.device_uri, template.name],
-            timeout=timeout or settings.CUPS_CONVERSION_TIMEOUT,
+            ["ipptool", "-T", str(operation_timeout), "-tv", printer.device_uri, template.name],
+            timeout=operation_timeout,
         )
     finally:
         Path(template.name).unlink(missing_ok=True)

@@ -59,6 +59,8 @@ CUPS_SERVER = os.environ.get("CUPS_SERVER", "").strip()
 CUPS_COMMAND_TIMEOUT = int(os.environ.get("CUPS_COMMAND_TIMEOUT", "20"))
 CUPS_STATUS_TIMEOUT = int(os.environ.get("CUPS_STATUS_TIMEOUT", "4"))
 CUPS_CONVERSION_TIMEOUT = int(os.environ.get("CUPS_CONVERSION_TIMEOUT", "300"))
+# Large raster jobs can take much longer to transfer and acknowledge than to render.
+CUPS_SUBMISSION_TIMEOUT = int(os.environ.get("CUPS_SUBMISSION_TIMEOUT", "1800"))
 CUPS_DISCOVERY_FILE = os.environ.get("CUPS_DISCOVERY_FILE", "").strip()
 OFFICE_CONVERSION_TIMEOUT = int(os.environ.get("OFFICE_CONVERSION_TIMEOUT", "180"))
 

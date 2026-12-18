@@ -84,6 +84,24 @@ class CupsParsingTests(TestCase):
         self.assertIn("ATTR keyword compression gzip", templates[0])
         self.assertIn("ATTR mimeMediaType document-format image/pwg-raster", templates[0])
 
+    @override_settings(CUPS_SUBMISSION_TIMEOUT=1800, CUPS_CONVERSION_TIMEOUT=300)
+    @patch("printmanager.services._run")
+    def test_large_document_upload_has_independent_timeout(self, run):
+        run.return_value = ""
+        printer = type("Printer", (), {"device_uri": "ipp://printer/ipp/print"})()
+        for operation, override, expected in (
+            ("Send-Document", None, 1800),
+            ("Get-Job-Attributes", 4, 4),
+            ("Cancel-Job", None, 300),
+            ("Send-Document", 900, 900),
+        ):
+            with self.subTest(operation=operation, override=override):
+                _ipp_job_operation(printer=printer, job_uri="ipp://printer/jobs/1",
+                    operation=operation, source_path="/tmp/document.urf",
+                    document_format="image/urf", timeout=override)
+                self.assertEqual(run.call_args.kwargs["timeout"], expected)
+                self.assertEqual(run.call_args.args[0][1:3], ["-T", str(expected)])
+
     @patch("printmanager.services._run")
     def test_job_operations_use_job_uri_without_printer_uri(self, run):
         printer = type("Printer", (), {"device_uri": "ipp://printer/ipp/print"})()
