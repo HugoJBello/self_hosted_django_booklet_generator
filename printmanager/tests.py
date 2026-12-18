@@ -688,6 +688,10 @@ class PrintingViewsTests(TestCase):
         job.status = "processing"
         job.status_data = {"job-impressions-completed": "12"}
         job.save()
+        data = self.client.get(reverse("printmanager:job_updates")).json()["jobs"][0]
+        self.assertEqual(data["label"], "Printing")
+        self.assertIn("rest of the document is being received", data["detail"])
+        self.assertIn("Printed impressions: 12", data["detail"])
         active.return_value = set()
         data = self.client.get(reverse("printmanager:job_updates")).json()["jobs"][0]
         self.assertIn("Printed impressions: 12", data["detail"])
@@ -960,6 +964,58 @@ class PrintingViewsTests(TestCase):
             printer=self.printer, path="/tmp/large.pdf", title="large.pdf",
             copies=3, page_ranges="2-8", options={"media": "A4"}, progress=ANY, receipt=ANY,
         )
+
+    @patch("printmanager.tasks.submit_pdf")
+    def test_upload_completion_preserves_concurrent_monitor_state(self, submit):
+        from django.utils import timezone
+        for status in ("processing", "completed", "error"):
+            with self.subTest(status=status):
+                job = PrintJob.objects.create(owner=self.user, printer=self.printer,
+                    document_name="race.pdf", document_path="/tmp/race.pdf", status="queued")
+
+                def upload(**kwargs):
+                    kwargs["receipt"]("ipp://printer/jobs/11", "IPP job 11", {}, {})
+                    PrintJob.objects.filter(pk=job.pk).update(status=status, last_checked_at=timezone.now(),
+                        status_detail="Latest printer state", status_data={"job-impressions-completed": "26"})
+                    return "IPP job 11", {}, {}, "ipp://printer/jobs/11"
+
+                submit.side_effect = upload
+                submit_print_job(job.pk)
+                job.refresh_from_db()
+                self.assertEqual(job.status, status)
+                self.assertEqual(job.status_detail, "Latest printer state")
+                self.assertEqual(job.status_data["job-impressions-completed"], "26")
+
+    @patch("printmanager.tasks.submit_pdf")
+    def test_upload_error_does_not_replace_confirmed_completion(self, submit):
+        job = PrintJob.objects.create(owner=self.user, printer=self.printer,
+            document_name="finished.pdf", document_path="/tmp/finished.pdf", status="queued")
+
+        def upload(**kwargs):
+            PrintJob.objects.filter(pk=job.pk).update(status="completed", status_detail="Printed successfully")
+            raise CupsError("Upload connection closed")
+
+        submit.side_effect = upload
+        submit_print_job(job.pk)
+        job.refresh_from_db()
+        self.assertEqual(job.status, "completed")
+        self.assertEqual(job.error_message, "")
+
+    @patch("printmanager.views._active_print_submissions")
+    def test_paper_pause_is_visible_while_document_is_still_uploading(self, active):
+        from django.utils import timezone
+        job = PrintJob.objects.create(owner=self.user, printer=self.printer,
+            document_name="paused.pdf", document_path="/tmp/paused.pdf", status="processing",
+            job_uri="ipp://printer/jobs/12", started_at=timezone.now(),
+            status_detail="Printing paused: load paper. The current job remains active; do not resend it.",
+            status_data={"job-state": "processing-stopped", "job-impressions-completed": "26"})
+        active.return_value = {job.pk}
+        self.client.force_login(self.user)
+        data = self.client.get(reverse("printmanager:job_updates")).json()["jobs"][0]
+        self.assertEqual(data["label"], "Paused")
+        self.assertIn("load paper", data["detail"])
+        self.assertIn("reception is still in progress", data["detail"])
+        self.assertIn("Printed impressions: 26", data["detail"])
 
     @patch("printmanager.tasks.read_job_status", return_value={
         "status": "processing", "detail": "media-empty", "attributes": {"job-state-reasons": "media-empty"},

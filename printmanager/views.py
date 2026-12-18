@@ -24,6 +24,7 @@ from activity.watermark import stamp_pdf
 from .forms import PrinterForm, PrintForm
 from .image_documents import convert_uploaded_image, is_supported_image
 from .models import Printer, PrintJob
+from .ipp_policy import job_is_paused
 from .services import CupsError, _run, certify_printer, configure_printer, discover_printers, printer_availabilities, probe_printer
 from .tasks import refresh_print_job, submit_print_job
 
@@ -491,7 +492,14 @@ def _job_live_data(job, active_submissions):
     sending = active and bool(job.job_uri) and job.pk in active_submissions
     preparing = active and bool(job.started_at) and not job.job_uri
     detail = job.status_detail
-    if sending:
+    if active and job_is_paused(job.status_data):
+        label = "Paused"
+        if sending:
+            detail += " Document reception is still in progress."
+    elif sending and job.status == "processing":
+        label = job.get_status_display()
+        detail = "Printing while the rest of the document is being received."
+    elif sending:
         label = "Sending"
         detail = "Sending document; waiting for the printer to confirm reception."
     elif preparing:

@@ -11,6 +11,8 @@ from urllib.parse import unquote, urlparse
 import fitz
 from django.conf import settings
 
+from .ipp_policy import GZIP_MIN_BYTES, document_compression, job_is_paused, job_status_detail, printer_readiness_error
+
 
 class CupsError(RuntimeError):
     pass
@@ -19,7 +21,7 @@ class CupsError(RuntimeError):
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 SAFE_OPTION = re.compile(r"^[A-Za-z0-9_.-]+$")
 SAFE_PAGE_RANGES = re.compile(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$")
-PWG_GZIP_MIN_BYTES = 64 * 1024 * 1024
+PWG_GZIP_MIN_BYTES = GZIP_MIN_BYTES
 MEDIA_POINTS = {
     "a3": (841.89, 1190.55),
     "iso_a3_297x420mm": (841.89, 1190.55),
@@ -115,7 +117,7 @@ def parse_devices(text):
 
 IPP_ATTRIBUTES = (
     "printer-name", "printer-info", "printer-location", "printer-make-and-model",
-    "printer-state", "media-default", "media-supported", "media-source-supported",
+    "printer-state", "printer-is-accepting-jobs", "media-default", "media-supported", "media-source-supported",
     "sides-default", "sides-supported", "print-color-mode-default",
     "print-color-mode-supported", "print-quality-default", "print-quality-supported",
     "printer-resolution-default", "printer-resolution-supported",
@@ -756,8 +758,22 @@ def read_job_status(job):
             raw[match.group(1)] = match.group(2)
     state = str(raw.get("job-state", "")).lower()
     status = {"3": "queued", "pending": "queued", "4": "queued", "pending-held": "queued", "5": "processing", "processing": "processing", "6": "processing", "processing-stopped": "processing", "7": "canceled", "canceled": "canceled", "8": "error", "aborted": "error", "9": "completed", "completed": "completed"}.get(state, "submitted")
-    reasons = raw.get("job-state-reasons", "").replace(",", ", ")
-    return {"status": status, "detail": reasons, "attributes": {key: raw[key] for key in ("job-state", "job-state-reasons", "job-impressions", "job-impressions-completed", "job-media-sheets-completed", "time-at-creation", "time-at-processing", "time-at-completed") if key in raw}}
+    identity = {}
+    if job_is_paused(raw) or (status == "error" and "resources-are-not-ready" in raw.get("job-state-reasons", "")):
+        try:
+            identity = inspect_ipp_printer(job.printer.device_uri, timeout=settings.CUPS_STATUS_TIMEOUT)
+        except CupsError:
+            # Keep the known job state even if the secondary printer query fails.
+            pass
+    attributes = {key: raw[key] for key in (
+        "job-state", "job-state-reasons", "job-impressions", "job-impressions-completed",
+        "job-media-sheets-completed", "time-at-creation", "time-at-processing", "time-at-completed",
+    ) if key in raw}
+    if identity:
+        attributes["printer-state-reasons"] = ",".join(identity.get("state_reasons", []))
+        attributes["printer-is-accepting-jobs"] = identity.get("accepting_jobs")
+    return {"status": status, "detail": job_status_detail(status, raw, identity), "attributes": attributes}
+
 
 
 def _verify_effective_options(requested, effective):
@@ -917,19 +933,13 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None, 
     if document_format in {"image/pwg-raster", "image/urf"} and _resolution_dpi(merged) > 600:
         merged["printer-resolution"] = "600dpi"
     pwg_sheet_back = ""
-    use_gzip = False
+    identity = {}
     if document_format in {"image/pwg-raster", "image/urf"}:
         identity = inspect_ipp_printer(printer.device_uri)
-        reasons = identity.get("state_reasons", [])
-        if any(reason.startswith("spool-area-full") for reason in reasons):
-            raise CupsError(
-                "The printer reports that its spool memory is full (spool-area-full). "
-                "Cancel retained jobs on the printer or restart it before retrying."
-            )
-        if identity.get("accepting_jobs") is False:
-            raise CupsError("The printer is not accepting print jobs. Check its control panel before retrying.")
+        readiness_error = printer_readiness_error(identity)
+        if readiness_error:
+            raise CupsError(readiness_error)
         pwg_sheet_back = identity.get("pwg_sheet_back", "")
-        use_gzip = "gzip" in identity["compressions"]
     if document_format == "image/pwg-raster" and merged.get("sides", "").startswith("two-sided-"):
         if pwg_sheet_back.lower() not in {"normal", "rotated", "flipped", "manual-tumble"}:
             raise CupsError("The printer did not report a supported PWG Raster back-side orientation.")
@@ -951,8 +961,7 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None, 
         if document_format != "application/pdf":
             converted_path = _convert_pdf(source_path, document_format, merged, page_ranges, pwg_sheet_back, progress=progress)
             source_path = converted_path
-            if use_gzip and converted_path.stat().st_size > PWG_GZIP_MIN_BYTES:
-                compression = "gzip"
+            compression = document_compression(identity, converted_path.stat().st_size, threshold=PWG_GZIP_MIN_BYTES)
         # Orientation and scaling have already been baked into raster formats.
         # Reapplying them in IPP can rotate the bitmap outside the physical
         # imageable area on otherwise successful driverless jobs.
@@ -977,7 +986,8 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None, 
             _verify_effective_options(transport_options, effective)
             if receipt:
                 receipt(job_uri.group(1), f"IPP job {job_id.group(1)} accepted by {printer.name}", merged, effective)
-            progress(f"Sending document to printer ({source_path.stat().st_size / (1024 * 1024):.1f} MB).")
+            progress(f"Sending document to printer ({source_path.stat().st_size / (1024 * 1024):.1f} MB before transport compression"
+                     f"{'; gzip enabled' if compression else ''}).")
             _ipp_job_operation(
                 printer=printer, job_uri=job_uri.group(1), operation="Send-Document",
                 source_path=source_path, document_format=document_format,

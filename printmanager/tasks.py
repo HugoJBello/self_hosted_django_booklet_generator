@@ -32,7 +32,7 @@ def submit_print_job(job_id):
         now = time.monotonic()
         phase = detail.split(":", 1)[0]
         if phase != last_progress[1] or now - last_progress[0] >= 2:
-            PrintJob.objects.filter(pk=job.pk).update(status_detail=detail)
+            PrintJob.objects.filter(pk=job.pk, status__in=("queued", "processing")).update(status_detail=detail)
             last_progress[:] = [now, phase]
 
     def record_receipt(uri, identifier, merged, effective):
@@ -53,31 +53,31 @@ def submit_print_job(job_id):
             receipt=record_receipt,
         )
         result, merged, effective = response[:3]
-        job.job_uri = response[3] if len(response) > 3 else ""
-        job.options = {"copies": copies, "page_ranges": page_ranges, **merged}
-        job.effective_options = effective
-        job.transport = "ipp-create-send"
-        job.cups_job_id = result
-        job.status = "queued"
-        job.status_detail = "Accepted by the printer queue."
-        job.error_message = ""
-        job.save(update_fields=(
-            "job_uri", "options", "effective_options", "transport", "cups_job_id",
-            "status", "status_detail", "error_message",
-        ))
+        # Monitoring runs while Send-Document is open. Do not overwrite newer
+        # printing, paused, or terminal state when the upload finally returns.
+        PrintJob.objects.filter(pk=job.pk).update(
+            job_uri=response[3] if len(response) > 3 else "",
+            options={"copies": copies, "page_ranges": page_ranges, **merged},
+            effective_options=effective, transport="ipp-create-send", cups_job_id=result,
+        )
+        PrintJob.objects.filter(pk=job.pk, status="queued", last_checked_at__isnull=True).update(
+            status_detail="Accepted by the printer queue.", error_message="",
+        )
     except CupsError as exc:
-        job.status = "error"
-        job.error_message = str(exc)
-        job.status_detail = "The document could not be submitted to the printer."
-        job.completed_at = timezone.now()
-        job.save(update_fields=("status", "error_message", "status_detail", "completed_at"))
+        _record_submission_failure(job.pk, str(exc))
     except Exception:
         logger.exception("Unexpected failure submitting print job %s", job.pk)
-        job.status = "error"
-        job.error_message = "An unexpected error occurred while submitting the document."
-        job.status_detail = "The document could not be submitted to the printer."
-        job.completed_at = timezone.now()
-        job.save(update_fields=("status", "error_message", "status_detail", "completed_at"))
+        _record_submission_failure(job.pk, "An unexpected error occurred while submitting the document.")
+
+
+def _record_submission_failure(job_id, message):
+    # A printer can finish before the HTTP upload connection closes. Preserve
+    # confirmed completion/cancellation, even if closing that connection fails.
+    PrintJob.objects.filter(pk=job_id).exclude(status__in=("completed", "canceled")).update(
+        status="error", error_message=message,
+        status_detail="The document could not be submitted to the printer.",
+        completed_at=timezone.now(),
+    )
 
 
 def refresh_print_job(job_id):
