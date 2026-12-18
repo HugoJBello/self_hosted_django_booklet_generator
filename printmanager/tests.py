@@ -115,6 +115,9 @@ class CupsParsingTests(TestCase):
                     source_path="/tmp/document.urf", document_format="image/urf",
                 )
                 request = requests[-1]
+                if operation == "Send-Document":
+                    self.assertIn("TRANSFER length", request)
+                    self.assertNotIn("COMPRESSION gzip", request)
                 self.assertIn(f"ATTR uri job-uri {job_uri}", request)
                 self.assertNotIn("ATTR uri printer-uri", request)
 
@@ -414,17 +417,20 @@ class CupsParsingTests(TestCase):
 
         operation.side_effect = record_operation
         try:
-            for compressions, payload, expected_gzip in (
-                (["none", "gzip"], b"PwgRaster" * 4, True),
-                (["none", "gzip"], b"small", False),
-                (["none"], b"PwgRaster" * 4, False),
+            for compressions, payload, expected_gzip, model, document_format in (
+                (["none", "gzip"], b"PwgRaster" * 4, True, "", "image/pwg-raster"),
+                (["none", "gzip"], b"small", False, "", "image/pwg-raster"),
+                (["none"], b"PwgRaster" * 4, False, "", "image/pwg-raster"),
+                (["none", "gzip"], b"Unirast" * 4, False, "Brother MFC-L2800DW", "image/urf"),
             ):
                 with self.subTest(compressions=compressions, payload=payload):
                     converted = tempfile.NamedTemporaryFile(suffix=".pwg", delete=False)
                     converted.write(payload)
                     converted.close()
                     convert.return_value = Path(converted.name)
-                    inspect.return_value = {"pwg_sheet_back": "rotated", "compressions": compressions}
+                    printer.document_formats = [document_format]
+                    printer.preferred_document_format = document_format
+                    inspect.return_value = {"pwg_sheet_back": "rotated", "compressions": compressions, "model": model}
                     _, merged, _, _ = submit_pdf(printer=printer, path=source.name, title="booklet.pdf")
                     compression, transmitted = sent[-1]
                     self.assertEqual(compression, "gzip" if expected_gzip else None)
