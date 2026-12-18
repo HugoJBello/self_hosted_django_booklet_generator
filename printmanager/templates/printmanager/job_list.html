@@ -41,6 +41,7 @@
           <div class="d-flex flex-wrap align-items-center gap-2 mb-2"><span class="badge {% if job.status == 'completed' %}text-bg-success{% elif job.status == 'processing' %}text-bg-primary{% elif job.status == 'error' %}text-bg-danger{% else %}text-bg-warning{% endif %}">{% if job.status == "queued" and job.started_at and not job.job_uri %}Preparing / sending{% else %}{{ job.get_status_display }}{% endif %}</span><span class="badge text-bg-light border">{{ job.printer }}</span></div>
           <h2 class="h5 text-break mb-1">{{ job.document_name }}</h2>
           <div class="small text-muted d-flex flex-wrap column-gap-3 row-gap-1"><span><i class="bi bi-person me-1"></i>{{ job.owner.username }}</span><time datetime="{{ job.created_at|date:'c' }}"><i class="bi bi-calendar3 me-1"></i>{{ job.created_at|date:"d/m/Y H:i:s" }}</time><span><i class="bi bi-hash me-1"></i>{{ job.cups_job_id|default:"No printer ID" }}</span>{% if job.last_checked_at %}<span>Checked {{ job.last_checked_at|timesince }} ago</span>{% endif %}</div>
+          {% if job.status == "queued" and job.started_at and not job.job_uri %}<div class="progress my-2" role="status" aria-label="Preparing print document"><div class="progress-bar progress-bar-striped progress-bar-animated w-100">Preparing document…</div></div>{% endif %}
           <div class="print-job-details mt-2">{% if job.error_message %}<div class="small text-danger">{{ job.error_message }}</div>{% endif %}{% if job.status_detail %}<div class="small">{{ job.status_detail }}</div>{% endif %}<details class="small mt-1"><summary class="text-muted">Options and IPP details</summary><pre class="bg-light p-2 rounded mt-2 text-wrap">Requested: {{ job.options }}
 Effective: {{ job.effective_options }}
 Status: {{ job.status_data }}</pre></details></div>
@@ -51,6 +52,6 @@ Status: {{ job.status_data }}</pre></details></div>
     {% empty %}<div class="card shadow-sm"><div class="card-body text-center text-muted py-5">No print jobs match this view.</div></div>{% endfor %}
   </div>
 </div>
-{% if counts.queued or counts.processing %}<script>setTimeout(() => location.reload(), 10000)</script>{% endif %}
+{% if counts.queued or counts.processing %}<script>setTimeout(() => location.reload(), 3000)</script>{% endif %}
 <script>(()=>{document.querySelectorAll('[data-job-thumbnail]').forEach(image=>{const sync=()=>image.parentElement.classList.toggle('is-landscape',image.naturalWidth>image.naturalHeight);image.complete?sync():image.addEventListener('load',sync,{once:true})})})();</script>
 {% endblock %}

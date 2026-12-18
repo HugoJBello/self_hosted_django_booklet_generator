@@ -4,7 +4,7 @@ import os
 import json
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -209,7 +209,9 @@ class CupsParsingTests(TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "test.urf"
             path.write_bytes(original)
-            _normalize_urf_luminance(path)
+            updates = []
+            _normalize_urf_luminance(path, progress=updates.append)
+            self.assertIn("2 pages checked (100%)", updates[-1])
             expected = bytearray(original)
             expected[13] = expected[12 + 32 + len(first) + 1] = 0
             self.assertEqual(path.read_bytes(), expected)
@@ -860,7 +862,7 @@ class PrintingViewsTests(TestCase):
         self.assertEqual(job.status_detail, "Accepted by the printer queue.")
         submit.assert_called_once_with(
             printer=self.printer, path="/tmp/large.pdf", title="large.pdf",
-            copies=3, page_ranges="2-8", options={"media": "A4"},
+            copies=3, page_ranges="2-8", options={"media": "A4"}, progress=ANY, receipt=ANY,
         )
 
     @patch("printmanager.tasks.read_job_status", return_value={

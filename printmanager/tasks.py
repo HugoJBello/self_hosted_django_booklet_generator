@@ -1,5 +1,6 @@
 """Background jobs for slow print conversion and submission."""
 import logging
+import time
 
 from django.utils import timezone
 
@@ -25,6 +26,21 @@ def submit_print_job(job_id):
     job.status_detail = "Preparing and sending the document to the printer."
     job.started_at = timezone.now()
     job.save(update_fields=("status_detail", "started_at"))
+    last_progress = [0.0, ""]
+
+    def report_progress(detail):
+        now = time.monotonic()
+        phase = detail.split(":", 1)[0]
+        if phase != last_progress[1] or now - last_progress[0] >= 2:
+            PrintJob.objects.filter(pk=job.pk).update(status_detail=detail)
+            last_progress[:] = [now, phase]
+
+    def record_receipt(uri, identifier, merged, effective):
+        PrintJob.objects.filter(pk=job.pk).update(
+            job_uri=uri, cups_job_id=identifier, transport="ipp-create-send",
+            effective_options=effective,
+        )
+
     try:
         response = submit_pdf(
             printer=job.printer,
@@ -33,6 +49,8 @@ def submit_print_job(job_id):
             copies=copies,
             page_ranges=page_ranges,
             options=requested,
+            progress=report_progress,
+            receipt=record_receipt,
         )
         result, merged, effective = response[:3]
         job.job_uri = response[3] if len(response) > 3 else ""

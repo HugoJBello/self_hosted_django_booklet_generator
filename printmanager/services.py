@@ -307,7 +307,7 @@ def _resolution_dpi(options):
     return min(max(int(match.group(1)) if match else 600, 72), 1200)
 
 
-def _convert_pdf(path, document_format, options, page_ranges="", pwg_sheet_back=""):
+def _convert_pdf(path, document_format, options, page_ranges="", pwg_sheet_back="", progress=None):
     """Render a PDF to a format accepted natively by a driverless printer."""
     if page_ranges and not SAFE_PAGE_RANGES.fullmatch(page_ranges):
         raise CupsError("Invalid page range.")
@@ -379,13 +379,25 @@ def _convert_pdf(path, document_format, options, page_ranges="", pwg_sheet_back=
         args.append(f"-sPageList={page_ranges}")
     args.append(str(path))
     try:
-        _run(args, timeout=settings.CUPS_CONVERSION_TIMEOUT)
+        # Run the external renderer while periodically reporting its output size.
+        if progress:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                rendering = executor.submit(_run, args, timeout=settings.CUPS_CONVERSION_TIMEOUT)
+                from concurrent.futures import TimeoutError as FutureTimeout
+                while True:
+                    try:
+                        rendering.result(timeout=2)
+                        break
+                    except FutureTimeout:
+                        progress(f"Rendering document: {output_path.stat().st_size / (1024 * 1024):.1f} MB prepared.")
+        else:
+            _run(args, timeout=settings.CUPS_CONVERSION_TIMEOUT)
         if not output_path.is_file() or output_path.stat().st_size == 0:
             raise CupsError("PDF conversion produced an empty print document.")
         if device == "ps2write":
             _set_postscript_duplex(output_path, options.get("sides"))
         if document_format == "image/urf" and options.get("print-color-mode") == "monochrome":
-            _normalize_urf_luminance(output_path)
+            _normalize_urf_luminance(output_path, progress=progress)
         if document_format == "image/urf":
             _validate_urf_header(output_path, options)
         if document_format == "image/pwg-raster":
@@ -451,7 +463,7 @@ def _encode_urf_row(row):
     return encoded
 
 
-def _normalize_urf_luminance(path):
+def _normalize_urf_luminance(path, progress=None):
     """Relabel DeviceW as W8 without decoding/recompressing unchanged pixels.
 
     Walk the compressed packets to find page boundaries, preserving both the
@@ -503,6 +515,8 @@ def _normalize_urf_luminance(path):
                         raise CupsError("PDF conversion produced invalid URF image dimensions.")
                 source[header_position + 1] = 0
                 pages += 1
+                if progress:
+                    progress(f"Preparing printer data: {pages} pages checked ({position * 100 // len(source)}%).")
             if not pages:
                 raise CupsError("PDF conversion produced an empty URF document.")
 
@@ -885,7 +899,9 @@ def _validate_transport_options(*, printer, source_path, title, copies, document
     raise CupsError("The printer rejected the print options after validation retries.")
 
 
-def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None):
+def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None, progress=None, receipt=None):
+    progress = progress or (lambda detail: None)
+    progress("Checking printer capabilities.")
     _validate_name(printer.name, "printer name")
     if not Path(path).is_file():
         raise CupsError("The PDF is no longer available.")
@@ -918,9 +934,10 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None):
             page_ranges = ""
             copies = 1
         if document_format != "application/pdf":
-            converted_path = _convert_pdf(source_path, document_format, merged, page_ranges, pwg_sheet_back)
+            converted_path = _convert_pdf(source_path, document_format, merged, page_ranges, pwg_sheet_back, progress=progress)
             source_path = converted_path
             if use_gzip and converted_path.stat().st_size > PWG_GZIP_MIN_BYTES:
+                progress("Compressing printer data without quality loss.")
                 compressed = tempfile.NamedTemporaryFile(prefix="print-", suffix=".pwg.gz", delete=False)
                 compressed_path = Path(compressed.name)
                 compressed.close()
@@ -932,6 +949,7 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None):
         # imageable area on otherwise successful driverless jobs.
         # Validate directly against the printer. The classic CUPS IPP backend
         # silently replaced duplex with one-sided for pass-through URF jobs.
+        progress("Validating print settings with the printer.")
         transport_options = _validate_transport_options(
             printer=printer, source_path=source_path, title=title, copies=copies,
             document_format=document_format, options=transport_options,
@@ -948,6 +966,9 @@ def submit_pdf(*, printer, path, title, copies=1, page_ranges="", options=None):
             stored = _ipp_job_operation(printer=printer, job_uri=job_uri.group(1), operation="Get-Job-Attributes")
             effective = _effective_ipp_options(stored)
             _verify_effective_options(transport_options, effective)
+            if receipt:
+                receipt(job_uri.group(1), f"IPP job {job_id.group(1)} accepted by {printer.name}", merged, effective)
+            progress(f"Sending document to printer ({source_path.stat().st_size / (1024 * 1024):.1f} MB).")
             _ipp_job_operation(
                 printer=printer, job_uri=job_uri.group(1), operation="Send-Document",
                 source_path=source_path, document_format=document_format,
